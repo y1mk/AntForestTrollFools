@@ -1309,6 +1309,14 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
     self.collectInterval = interval;
     self.failedTimes = 0; //每次重新启动定时器时 失败次数均要置 0
     [self recordStage:[NSString stringWithFormat:@"后台循环已启动（%ld 分钟）", (long)MAX(1, interval / 60)]];
+    // PK 补丁 v4：构建指纹（编译期常量写死进二进制），用来确认手上这份 dylib 到底是哪一次构建
+    {
+        static BOOL pkFingerprintPrinted = NO;
+        if (!pkFingerprintPrinted) {
+            pkFingerprintPrinted = YES;
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v4）", __DATE__, __TIME__]];
+        }
+    }
     
     // 使用 NSRunLoopCommonModes 防止界面交互或真后台模式切换时定时器冻结
     self.autoCollectTimer = [NSTimer timerWithTimeInterval:interval
