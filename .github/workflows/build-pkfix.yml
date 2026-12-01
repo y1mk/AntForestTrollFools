@@ -1,68 +1,50 @@
-name: build-pkfix-dylib
+name: AntForestPort-pkfix-v8
 
 on:
   workflow_dispatch:
 
 jobs:
   build:
-    # macos-14 已于 2026-11-02 退役；macos-15 默认 arm64，免费账号常因容量紧张排队超时。
-    # macos-15-intel 是 x64 宿主，产物架构仍由 Makefile 的 -target 决定。
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v4
+      - name: 检出源码
+        uses: actions/checkout@v4
 
-      - name: 显示 Xcode 与 iPhoneOS SDK
+      - name: 校验补丁已就位
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
+          set -e
+          for sym in pkDiagRecord drainPkCandidates harvestPkCandidatesFromPayload allshield "PK补收 v8" markFarmPageActive isFarmPageActive logFarmSkipIfNeeded; do
+            if ! grep -q "$sym" antforest/AntForestManager.m PortEntry.m; then
+              echo "::error::缺少补丁符号：$sym"; exit 1
+            fi
+          done
+          echo "源码补丁校验通过"
 
-      - name: 清空仓库自带的预编译 dylib（关键）
+      - name: 清理预编译产物
         run: |
-          echo "编译前 build/："
-          ls -l build/ || true
-          # 仓库里提交了 build/*.dylib，checkout 时间戳比源码新，
-          # make 会判定已最新而跳过编译，直接上传旧文件。必须先清掉。
           rm -rf build
           mkdir -p build
-          echo "已清空"
+          echo "已清空 build，避免仓库内旧 dylib 被 make 判定为最新而跳过编译"
 
-      - name: 强制编译（-B 忽略时间戳）
+      - name: 强制重新编译
+        run: make -B
+
+      - name: 断言产物确实是本次新编的
         run: |
-          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-          make -B build/AntForestPort-v3.2.8.dylib
+          set -e
           ls -l build/
+          for sym in pkDiagRecord drainPkCandidates "PK补收 v8" markFarmPageActive isFarmPageActive logFarmSkipIfNeeded portViewIsOnScreen; do
+            if ! strings -a build/AntForestPort-v3.2.8.dylib | grep -q "$sym"; then
+              echo "::error::dylib 缺少 $sym，编译可能被跳过"; exit 1
+            fi
+          done
+          lipo -info build/AntForestPort-v3.2.8.dylib
+          cp build/AntForestPort-v3.2.8.dylib build/AntForestPort-pkfix-v8.dylib
+          shasum -a 256 build/AntForestPort-pkfix-v8.dylib
 
-      - name: 断言 PK 补丁真的进了二进制
-        run: |
-          F=build/AntForestPort-v3.2.8.dylib
-          if ! strings "$F" | grep -q 'pkDiagRecord'; then
-            echo "::error::产物里没有 pkDiagRecord，说明编译的不是含补丁的源码"
-            exit 1
-          fi
-          if ! strings "$F" | grep -q 'drainPkCandidates'; then
-            echo "::error::产物里没有 drainPkCandidates"
-            exit 1
-          fi
-          if ! strings "$F" | grep -q 'harvestPkCandidatesFromPayload'; then
-            echo "::error::产物里没有 harvestPkCandidatesFromPayload"
-            exit 1
-          fi
-          echo "补丁符号校验通过"
-
-      - name: 重命名为 v4 并签名
-        run: |
-          F=build/AntForestPort-v3.2.8.dylib
-          cp "$F" build/AntForestPort-pkfix-v4.dylib
-          ldid -S build/AntForestPort-pkfix-v4.dylib && echo "signed" || echo "ldid 不可用，跳过签名"
-
-      - name: 架构与校验值
-        run: |
-          lipo -info build/AntForestPort-pkfix-v4.dylib
-          shasum -a 256 build/AntForestPort-pkfix-v4.dylib
-          stat -f "字节数=%z" build/AntForestPort-pkfix-v4.dylib
-
-      - uses: actions/upload-artifact@v4
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
         with:
-          name: AntForestPort-pkfix-v4
-          path: build/AntForestPort-pkfix-v4.dylib
+          name: AntForestPort-pkfix-v8
+          path: build/AntForestPort-pkfix-v8.dylib
           if-no-files-found: error
