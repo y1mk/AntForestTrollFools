@@ -12,6 +12,7 @@
 #import "Tool.h"
 
 @interface AntForestManager ()
+-(void)pkDiagRecord:(NSString *)message key:(NSString *)key limit:(NSUInteger)limit;
 -(void)ensurePkCandidateStores;
 -(void)harvestPkCandidatesFromPayload:(NSDictionary *)payload;
 -(void)prunePkCandidates;
@@ -7652,6 +7653,20 @@ static BOOL oceanPlanLoggedThisRound = NO;
 
 #pragma mark - PK 榜能量补收
 
+// PK 补丁 v3：面板可见诊断。recordStage 对以「诊断 ·」开头的内容只走 NSLog，
+// 手机上（没有 Console.app）根本看不到，所以诊断一律用本方法写入面板。
+- (void)pkDiagRecord:(NSString *)message key:(NSString *)key limit:(NSUInteger)limit {
+    if (!message.length) return;
+    static NSMutableDictionary<NSString *, NSNumber *> *diagCounts = nil;
+    static dispatch_once_t diagOnce;
+    dispatch_once(&diagOnce, ^{ diagCounts = [NSMutableDictionary dictionary]; });
+    NSString *k = key.length ? key : @"-";
+    NSUInteger n = [diagCounts[k] unsignedIntegerValue];
+    if (n >= limit) return;
+    diagCounts[k] = @(n + 1);
+    [self recordStage:message];
+}
+
 static NSArray<NSString *> *pkStrongFieldKeys(void) {
     static NSArray<NSString *> *keys = nil;
     static dispatch_once_t onceToken;
@@ -7726,12 +7741,25 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 
 // 从 PK 榜/段位榜/能量挑战榜回包中采集好友 userId（只入独立池，绝不写入 friendsRank，避免污染 H5 排行缓存）
 -(void)harvestPkCandidatesFromPayload:(NSDictionary *)payload {
-    if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
+    if (!self.enableAutoCollect) {
+        [self pkDiagRecord:@"[PK诊断] 自动收能量未开启，跳过 PK 采集" key:@"autooff" limit:2];
+        return;
+    }
+    if (!isPkRankCollectEnabled()) {
+        [self pkDiagRecord:@"[PK诊断] 开关 enablePkRankCollect=NO，跳过 PK 采集" key:@"flagoff" limit:2];
+        return;
+    }
     @try {
-        if (![payload isKindOfClass:NSDictionary.class]) return;
+        if (![payload isKindOfClass:NSDictionary.class]) {
+            [self pkDiagRecord:@"[PK诊断] 回包不是字典，跳过 PK 采集" key:@"notdict" limit:2];
+            return;
+        }
         NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
         pkCollectItemsFromNode(payload, 0, items);
-        if (!items.count) return;
+        if (!items.count) {
+            [self pkDiagRecord:@"[PK诊断] 疑似 PK 回包但解析出 0 条候选，容器键不在白名单，需要扩键" key:@"zeroitems" limit:3];
+            return;
+        }
         [self ensurePkCandidateStores];
         pkLastHarvestTime = [[NSDate date] timeIntervalSince1970];
         long long expireMs = (long long)((pkLastHarvestTime + kPkCandidateTTL) * 1000.0);
@@ -7758,6 +7786,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         }
         if (added) {
             [self recordStage:[NSString stringWithFormat:@"PK榜 · 采集到 %lu 位候选好友，待回访 %lu 位", (unsigned long)added, (unsigned long)pkCandidateIds.count]];
+        } else {
+            [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 解析到 %lu 条条目但未提取到新 userId（字段名可能不同，或全是自己/已回访）", (unsigned long)items.count] key:@"zeroadded" limit:3];
         }
     } @catch (NSException *exception) {
         NSLog(@"[AntForestPort] harvestPkCandidates exception: %@", exception.reason);
@@ -7844,6 +7874,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 }
 
 -(void)matchFriendIdAndBubbles:(id)args {
+    // PK 补丁 v3：注入自检（面板可见，最多 2 次）。看不到这行 = 注入的不是本补丁 dylib
+    [self pkDiagRecord:@"[PK诊断] 补丁已加载，回包钩子生效（看不到这行说明注入的不是本补丁 dylib）" key:@"loaded" limit:2];
     @try {
         BOOL isTotalRankResponse = NO;
         if ([args isKindOfClass:NSDictionary.class]) {
@@ -8067,7 +8099,38 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
             BOOL hasWeakPkField = opLooksPk ? pkCollectMatchedKeys(resData, dict, pkWeakFieldKeys(), pkMatchedKeys) : NO;
 
             // PK 补丁：候选采集与判定解耦——只要像 PK 榜就先收人，避免以后判定再变又把 userId 丢光
-            if (pkPayloadLooksLikePk(resData, dict, opType)) {
+            BOOL pkLooksPk = pkPayloadLooksLikePk(resData, dict, opType);
+            // PK 补丁 v3：对「疑似榜单回包」打印面板可见诊断（真实 opType / 顶层键 / 解析条目数）
+            BOOL pkDiagRankish = (resData[@"friendRanking"] != nil || dict[@"friendRanking"] != nil ||
+                                  resData[@"totalDatas"] != nil || dict[@"totalDatas"] != nil ||
+                                  resData[@"pkDatas"] != nil || dict[@"pkDatas"] != nil ||
+                                  resData[@"pkRanking"] != nil || dict[@"pkRanking"] != nil ||
+                                  resData[@"energyChallengeRank"] != nil || dict[@"energyChallengeRank"] != nil ||
+                                  resData[@"challengeRank"] != nil || dict[@"challengeRank"] != nil ||
+                                  resData[@"userPkInfo"] != nil || dict[@"userPkInfo"] != nil ||
+                                  resData[@"rankDisplayParamsVO"] != nil || dict[@"rankDisplayParamsVO"] != nil ||
+                                  resData[@"promoteLineEnergy"] != nil || dict[@"promoteLineEnergy"] != nil ||
+                                  resData[@"rankHeadPortraitVOS"] != nil || dict[@"rankHeadPortraitVOS"] != nil ||
+                                  resData[@"seasonInfo"] != nil || dict[@"seasonInfo"] != nil);
+            if (pkDiagRankish) {
+                NSMutableArray<NSDictionary *> *pkDiagItems = [NSMutableArray array];
+                pkCollectItemsFromNode(resData, 0, pkDiagItems);
+                if (!pkDiagItems.count && [dict isKindOfClass:NSDictionary.class]) {
+                    pkCollectItemsFromNode(dict, 0, pkDiagItems);
+                }
+                NSString *rkStr = [resData isKindOfClass:NSDictionary.class] ? [[[resData allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"";
+                NSString *dkStr = [dict isKindOfClass:NSDictionary.class] ? [[[dict allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"";
+                if (!rkStr.length) rkStr = @"(空)";
+                if (!dkStr.length) dkStr = @"(空)";
+                if (rkStr.length > 150) rkStr = [[rkStr substringToIndex:150] stringByAppendingString:@"…"];
+                if (dkStr.length > 80) dkStr = [[dkStr substringToIndex:80] stringByAppendingString:@"…"];
+                [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 榜单回包 op=%@ 像PK=%@ 条目=%lu｜resData键=%@｜外层键=%@",
+                              (opType.length ? opType : @"(空)"), (pkLooksPk ? @"是" : @"否"),
+                              (unsigned long)pkDiagItems.count, rkStr, dkStr]
+                               key:[NSString stringWithFormat:@"rank:%@", opType]
+                             limit:3];
+            }
+            if (pkLooksPk) {
                 [self harvestPkCandidatesFromPayload:(dict ?: resData)];
             }
 
