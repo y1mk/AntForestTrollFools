@@ -2,21 +2,23 @@ name: build-pkfix-dylib
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ pk-fix ]
 
 jobs:
   build:
-    runs-on: macos-14
+    # GitHub 已于 2026-11-02 退役 macos-14 全部标签，改用 macos-15（arm64，Xcode 16.x）
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
-      - name: 显示 Xcode 版本
-        run: xcodebuild -version
+      - name: 显示 Xcode 与 iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
 
       - name: 编译（arm64 + arm64e 通用 dylib）
         run: |
-          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make all
+          DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
+          make build/AntForestPort-v3.2.8.dylib
 
       - name: 列出产物
         run: ls -l build/
@@ -27,8 +29,9 @@ jobs:
           brew install ldid
           for f in build/*.dylib; do ldid -S "$f" && echo "signed: $f"; done
 
-      - name: 计算 sha256
+      - name: 校验架构并计算 sha256
         run: |
+          lipo -info build/*.dylib
           shasum -a 256 build/*.dylib
 
       - uses: actions/upload-artifact@v4
