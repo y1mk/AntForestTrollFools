@@ -85,6 +85,31 @@ static BOOL isEarnEnergyURL(NSURL *url) {
     return [text containsString:@"forcewhackmole=y"] || [text containsString:@"whackmole"] || [text containsString:@"earnenergy"] || [text containsString:@"earn_energy"] || [text containsString:@"earn.html"];
 }
 
+// v8：判断某个 bridge 的承载视图此刻是否真的在屏幕上（未被其它页面覆盖），
+// 用来区分“用户正在浏览芭芭农场”和“农场 WebView 在后台保活”。
+static UIView *portBridgeHostView(id bridge) {
+    if (!bridge) return nil;
+    if ([bridge respondsToSelector:@selector(contentView)]) {
+        id cv = [bridge contentView];
+        if ([cv isKindOfClass:UIView.class]) return (UIView *)cv;
+    }
+    if ([bridge respondsToSelector:@selector(webView)]) {
+        id wv = [bridge webView];
+        if ([wv isKindOfClass:UIView.class]) return (UIView *)wv;
+    }
+    return nil;
+}
+
+static BOOL portViewIsOnScreen(UIView *v) {
+    if (!v || v.hidden || v.alpha <= 0.01) return NO;
+    UIWindow *w = v.window;
+    if (!w) return NO;
+    CGPoint center = [v convertPoint:CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds)) toView:nil];
+    UIView *hit = [w hitTest:center withEvent:nil];
+    if (!hit) return YES;   // 命中不到任何视图时退回“在窗口且未隐藏”
+    return (hit == v) || [hit isDescendantOfView:v];
+}
+
 static BOOL isPkOrChallengeURL(NSURL *url) {
     if (!url) return NO;
     NSString *text = [url.absoluteString lowercaseString];
@@ -2820,6 +2845,20 @@ static void portDoFlushMessageQueue(id self, SEL _cmd, id msg, id url) {
         if (!msgStr) msgStr = [msg description];
         
         if (msgStr.length) {
+            // v7：PK 榜单请求探针（默认开启、2 秒限流）。只抓疑似挑战/榜单类请求的完整请求体，
+            // 用来确定 PK 榜翻页接口的 operationType 与分页参数（pageIndex/startIndex/cursor 等），
+            // 拿到后即可在后台静默翻页，不再需要人工下拉。
+            if ([msgStr containsString:@"operationType"] &&
+                ([msgStr containsString:@"nergyChallenge"] || [msgStr containsString:@"hallengeRank"] ||
+                 [msgStr containsString:@"pvp"] || [msgStr containsString:@"Pvp"] ||
+                 [msgStr containsString:@"PkRank"] || [msgStr containsString:@"pkRank"])) {
+                static NSDate *lastPkReqProbeDate = nil;
+                if (!lastPkReqProbeDate || [[NSDate date] timeIntervalSinceDate:lastPkReqProbeDate] > 2.0) {
+                    lastPkReqProbeDate = [NSDate date];
+                    NSString *pkReqPreview = msgStr.length > 800 ? [msgStr substringToIndex:800] : msgStr;
+                    [[AntForestManager sharedInstance] recordStage:[NSString stringWithFormat:@"[PK请求] %@", pkReqPreview]];
+                }
+            }
             static NSRegularExpression *opRegex = nil;
             static dispatch_once_t onceToken;
             dispatch_once(&onceToken, ^{
@@ -2948,6 +2987,19 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         if (manager.rewardTaskBridge == self) {
             manager.rewardTaskBridge = manager.jsBridge;
         }
+        // v7：PK 榜/挑战榜子页面的回包只做“只读采集”。
+        // 这里只把 userId 塞进候选池：不绑定 bridge、不向该 bridge 发任何 RPC，
+        // 因此不会触发“pvpHome Bridge 被误绑后狂发森林任务 RPC 导致卡在稍等片刻”的旧问题。
+        @try {
+            id pkPayload = nil;
+            if ([value isKindOfClass:NSDictionary.class]) {
+                id pkResData = ((NSDictionary *)value)[@"resData"];
+                pkPayload = [pkResData isKindOfClass:NSDictionary.class] ? pkResData : value;
+            }
+            if ([pkPayload isKindOfClass:NSDictionary.class]) {
+                [(id)manager harvestPkCandidatesFromPayload:(NSDictionary *)pkPayload];
+            }
+        } @catch (NSException *e) {}
         if (originalTransformResponseData) {
             return originalTransformResponseData(self, _cmd, value);
         }
@@ -2988,6 +3040,14 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
                              resData[@"indexDeliveryList"] || dict[@"indexDeliveryList"] ||
                              ((isFarmByUrl || manager.farmBridge == self) && (resData[@"taskList"] || dict[@"taskList"] || resData[@"limitedTimeChallenge"] || dict[@"limitedTimeChallenge"])));
         isFarmResp = !isManor && (isFarmByUrl || isFarmByData || (manager.farmBridge == self));
+        // v8：只有带农场 URL 或农场专属数据（manureFactory/taskList/limitedTimeChallenge 等）的回包
+        // 才刷新“农场页前台”标记；仅靠 farmBridge==self 兜底的回包不刷新，避免桥在后台永久保活。
+        if (isFarmResp && (isFarmByUrl || isFarmByData)) {
+            UIView *fkHostView = portBridgeHostView(self);
+            if (portViewIsOnScreen(fkHostView)) {
+                [(id)manager markFarmPageActive:YES];
+            }
+        }
 
         if (isFarmResp) {
             if (manager.manorBridge == self) manager.manorBridge = nil;
@@ -2998,6 +3058,7 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
 
     if (isForest) {
         if (ctrlUrl && isSelfForestHomeURL(ctrlUrl)) {
+            [(id)manager markFarmPageActive:NO];   // v8：回到森林首页即视为离开农场
             if (manager.jsBridge != self) {
                 manager.jsBridge = self;
                 [manager recordStage:@"诊断 · 已绑定森林首页 H5 Bridge"];
@@ -3009,8 +3070,9 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
             BOOL isFirstBind = (manager.farmBridge != self);
             if (isFirstBind) {
                 manager.farmBridge = self;
+                [(id)manager markFarmPageActive:YES];   // v8：首次绑定农场桥即视为进入农场页
                 [manager recordStage:@"芭芭农场 · 已绑定农场 H5 Bridge"];
-                if (manager.enableAutoFarmTasks) {
+                if (manager.enableAutoFarmTasks && [(id)manager isFarmPageActive]) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                         [manager queryFarmTaskList];
                         [manager openFarmTaskPanelOnWebView];
@@ -3018,7 +3080,9 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
                     });
                 }
             }
-            [manager handleFarmResponse:dict ?: resData];
+            if (manager.enableAutoFarmTasks && [(id)manager isFarmPageActive]) {
+                [manager handleFarmResponse:dict ?: resData];
+            }
         }
         if (isManor && manager.enableAutoManor) {
             // ManorProbe-RPC-REQ: 庄园自动化由 handleManorResponse 与静默 RPC 驱动
