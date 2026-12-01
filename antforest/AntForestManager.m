@@ -11,6 +11,14 @@
 #import <objc/message.h>
 #import "Tool.h"
 
+@interface AntForestManager ()
+-(void)ensurePkCandidateStores;
+-(void)harvestPkCandidatesFromPayload:(NSDictionary *)payload;
+-(void)prunePkCandidates;
+-(void)schedulePkCandidateDrain;
+-(void)drainPkCandidates;
+@end
+
 @implementation AntForestManager
 
 static AntForestManager *afm = nil;
@@ -64,6 +72,75 @@ static NSMutableDictionary<NSString *, NSNumber *> *lastAnimalCollectAttemptTime
 static NSMutableSet<NSString *> *shieldReportedFriendsInRound = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *sShieldedFriendsExpireMs = nil;
 static NSMutableSet<NSString *> *sDoubleCollectCheckedUsers = nil;
+
+// ===================== PK 榜能量补收（iOS 16 补丁） =====================
+// 目的：把 PK 榜/段位榜/能量挑战榜里出现的好友 userId 采集进独立候选池，
+// 在不写入 friendsRank、不触发 H5 翻页与刷新事件的前提下，回访其主页并收取成熟能量。
+// iOS 16 走标准 iOS15+ 包（arm64 + arm64e），本补丁不引入任何 iOS15+ 专有 API 之外的依赖。
+static NSMutableArray<NSString *> *pkCandidateIds = nil;                        // 待回访的 PK 榜候选好友
+static NSMutableDictionary<NSString *, NSNumber *> *pkCandidateExpireMs = nil;   // 候选有效期（毫秒时间戳）
+static NSMutableSet<NSString *> *pkCandidateChecked = nil;                       // 本日已回访过的候选
+static NSString *pkCandidateCheckedDay = nil;
+static NSTimeInterval pkLastHarvestTime = 0;                                     // 最近一次采集时间
+static NSTimeInterval pkLastDrainTime = 0;                                       // 最近一次回访开始时间
+static BOOL pkDrainRunning = NO;
+static NSUInteger pkDrainRound = 0;
+
+static const NSUInteger kPkCandidateMaxPool = 200;       // 候选池上限，防止内存与请求爆炸
+static const NSUInteger kPkDrainMaxPerRound = 6;         // 每轮最多回访人数（控风控）
+static const NSTimeInterval kPkDrainGap = 1.4;           // 每位回访间隔（秒）
+static const NSTimeInterval kPkDrainCooldown = 60.0;     // 两轮之间最小间隔
+static const NSTimeInterval kPkCandidateTTL = 6 * 3600;  // 候选有效期（秒）
+static const BOOL kPkCollectWhileOnRankPage = YES;       // YES=停留在 PK 榜页面也回访；若出现页面异常改为 NO
+
+static NSSet<NSString *> *pkRankContainerKeys(void) {
+    static NSSet<NSString *> *set = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        set = [NSSet setWithObjects:
+               @"friendRanking", @"totalDatas", @"pkDatas", @"pkRanking", @"pkRankList",
+               @"rankList", @"rankingList", @"userRankList", @"userList", @"competitorList",
+               @"challengeRankList", @"challengeRank", @"energyChallengeRank", @"rankItems",
+               @"rankDataList", @"rankHeadPortraitVOS", @"items", @"list", nil];
+    });
+    return set;
+}
+
+static BOOL isPkRankCollectEnabled(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults objectForKey:@"enablePkRankCollect"] == nil) return YES; // 默认开启
+    return [defaults boolForKey:@"enablePkRankCollect"];
+}
+
+// 递归采集榜单类结构中的候选条目（深度上限 3，只进入白名单容器键）
+static void pkCollectItemsFromNode(id node, NSUInteger depth, NSMutableArray<NSDictionary *> *outItems) {
+    if (!node || depth > 3 || outItems.count >= kPkCandidateMaxPool) return;
+    NSSet *containers = pkRankContainerKeys();
+    if ([node isKindOfClass:NSArray.class]) {
+        for (id child in (NSArray *)node) {
+            if (outItems.count >= kPkCandidateMaxPool) return;
+            if ([child isKindOfClass:NSDictionary.class]) {
+                NSDictionary *d = (NSDictionary *)child;
+                if ([AntForestManager extractUserIdFromDictionary:d].length) [outItems addObject:d];
+                for (NSString *key in d) {
+                    if ([containers containsObject:key]) pkCollectItemsFromNode(d[key], depth + 1, outItems);
+                }
+            } else if ([child isKindOfClass:NSArray.class]) {
+                pkCollectItemsFromNode(child, depth + 1, outItems);
+            }
+        }
+        return;
+    }
+    if ([node isKindOfClass:NSDictionary.class]) {
+        NSDictionary *d = (NSDictionary *)node;
+        if ([AntForestManager extractUserIdFromDictionary:d].length && outItems.count < kPkCandidateMaxPool) {
+            [outItems addObject:d];
+        }
+        for (NSString *key in d) {
+            if ([containers containsObject:key]) pkCollectItemsFromNode(d[key], depth + 1, outItems);
+        }
+    }
+}
 
 static NSString *getTaskActiveStartTimeString(void) {
     NSString *t = AntForestManager.sharedInstance.rewardTaskStartTime;
@@ -1198,6 +1275,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf checkScheduledCollect];
                 [weakSelf checkScanDeadlockWatchdog];
+                [weakSelf schedulePkCandidateDrain];   // PK 补丁：兜底驱动，内部自带节流与互斥
             });
         });
         dispatch_resume(sBackgroundPulseTimer);
@@ -7572,6 +7650,199 @@ static BOOL oceanPlanLoggedThisRound = NO;
     }
 }
 
+#pragma mark - PK 榜能量补收
+
+static NSArray<NSString *> *pkStrongFieldKeys(void) {
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[@"currentEnergyPvpBattleRecord", @"previousEnergyPvpBattleRecord", @"accumulativeWinProgress",
+                 @"waitToReceiveRewardCount", @"waitToReceiveRecordCount", @"energyChallengeRank",
+                 @"energyPvpInfo", @"userPkInfo", @"pkRanking", @"pkRankList", @"pkDatas",
+                 @"pkTaskList", @"pkTasks", @"challengeRank"];
+    });
+    return keys;
+}
+
+static NSArray<NSString *> *pkWeakFieldKeys(void) {
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[@"rankDisplayParamsVO", @"dynamicPromoteVO", @"promoteLineEnergy", @"keepLineEnergy",
+                 @"demoteLineEnergy", @"relegateLineEnergy", @"nextRankLevelName", @"promoteCount",
+                 @"currentSeasonInfo", @"seasonInfo", @"rankHeadPortraitVOS"];
+    });
+    return keys;
+}
+
+static NSArray<NSString *> *pkOnlyContainerKeys(void) {
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[@"pkDatas", @"pkRanking", @"pkRankList", @"rankList", @"userRankList",
+                 @"competitorList", @"challengeRankList", @"rankItems", @"rankDataList"];
+    });
+    return keys;
+}
+
+static BOOL pkCollectMatchedKeys(NSDictionary *resData, NSDictionary *dict, NSArray<NSString *> *keys, NSMutableArray<NSString *> *matched) {
+    BOOL found = NO;
+    for (NSString *key in keys) {
+        if (resData[key] != nil || dict[key] != nil) {
+            found = YES;
+            if (matched) [matched addObject:key];
+        }
+    }
+    return found;
+}
+
+// PK 榜候选采集的触发条件（与“是否拦截侧链”的判定完全解耦）
+static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSString *opType) {
+    NSString *opLower = [opType lowercaseString];
+    if (isStrictPkOperationName(opType) || [opLower containsString:@"pk"] || [opLower containsString:@"pvp"] ||
+        [opLower containsString:@"challenge"] || [opLower containsString:@"filluserrobflag"] ||
+        [opLower containsString:@"arena"]) {
+        return YES;
+    }
+    if (pkCollectMatchedKeys(resData, dict, pkStrongFieldKeys(), nil)) return YES;
+    if (pkCollectMatchedKeys(resData, dict, pkWeakFieldKeys(), nil)) return YES;
+    if (pkCollectMatchedKeys(resData, dict, pkOnlyContainerKeys(), nil)) return YES;
+    return NO;
+}
+
+-(void)ensurePkCandidateStores {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        pkCandidateIds = [NSMutableArray array];
+        pkCandidateExpireMs = [NSMutableDictionary dictionary];
+        pkCandidateChecked = [NSMutableSet set];
+    });
+    NSString *today = getCurrentDateString();
+    if (![pkCandidateCheckedDay isEqualToString:today]) {
+        pkCandidateCheckedDay = today;
+        [pkCandidateChecked removeAllObjects];
+    }
+}
+
+// 从 PK 榜/段位榜/能量挑战榜回包中采集好友 userId（只入独立池，绝不写入 friendsRank，避免污染 H5 排行缓存）
+-(void)harvestPkCandidatesFromPayload:(NSDictionary *)payload {
+    if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
+    @try {
+        if (![payload isKindOfClass:NSDictionary.class]) return;
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        pkCollectItemsFromNode(payload, 0, items);
+        if (!items.count) return;
+        [self ensurePkCandidateStores];
+        pkLastHarvestTime = [[NSDate date] timeIntervalSince1970];
+        long long expireMs = (long long)((pkLastHarvestTime + kPkCandidateTTL) * 1000.0);
+        NSUInteger added = 0;
+        for (NSDictionary *item in items) {
+            NSString *uid = [AntForestManager extractUserIdFromDictionary:item];
+            if (!uid.length || [uid isEqualToString:self.myUserId]) continue;
+            if ([pkCandidateChecked containsObject:uid]) continue;
+            if ([pkCandidateIds containsObject:uid]) continue;
+            NSString *name = [AntForestManager extractNameFromDictionary:item];
+            if (name.length && ![self.friendsName[uid] isKindOfClass:NSDictionary.class]) {
+                self.friendsName[uid] = @{ @"displayName": name };
+            }
+            // 榜单自带“可收/可复活”标记的插队到队首，优先回访
+            BOOL hotCandidate = ([[item objectForKey:@"canCollectEnergy"] isEqualToNumber:@1] || canReviveFriendBubble(item));
+            if (hotCandidate) {
+                [pkCandidateIds insertObject:uid atIndex:0];
+            } else {
+                [pkCandidateIds addObject:uid];
+            }
+            pkCandidateExpireMs[uid] = @(expireMs);
+            added++;
+            if (pkCandidateIds.count >= kPkCandidateMaxPool) break;
+        }
+        if (added) {
+            [self recordStage:[NSString stringWithFormat:@"PK榜 · 采集到 %lu 位候选好友，待回访 %lu 位", (unsigned long)added, (unsigned long)pkCandidateIds.count]];
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[AntForestPort] harvestPkCandidates exception: %@", exception.reason);
+    }
+}
+
+-(void)prunePkCandidates {
+    [self ensurePkCandidateStores];
+    long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    NSMutableArray *expired = [NSMutableArray array];
+    for (NSString *uid in pkCandidateIds) {
+        long long expireMs = [pkCandidateExpireMs[uid] longLongValue];
+        if (expireMs <= 0 || expireMs < nowMs || [pkCandidateChecked containsObject:uid]) {
+            [expired addObject:uid];
+        }
+    }
+    if (expired.count) {
+        [pkCandidateIds removeObjectsInArray:expired];
+        [pkCandidateExpireMs removeObjectsForKeys:expired];
+    }
+}
+
+// 轻量入口：节流后延时进入实际回访；可由首页回包、后台脉冲、扫描结束多处调用
+-(void)schedulePkCandidateDrain {
+    if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
+    if (!self.jsBridge || pkDrainRunning || self.isScanRunning) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - pkLastDrainTime < kPkDrainCooldown) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        [self drainPkCandidates];
+    });
+}
+
+-(void)drainPkCandidates {
+    if (!self.enableAutoCollect || !isPkRankCollectEnabled() || !self.jsBridge) return;
+    if (pkDrainRunning || self.isScanRunning) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - pkLastDrainTime < kPkDrainCooldown) return;
+    // 安全模式（kPkCollectWhileOnRankPage = NO）下，用户仍停留在 PK 榜页面时不打扰，等其回到首页再补收
+    if (!kPkCollectWhileOnRankPage && self.lastPkInteractionTime > 0 && now - self.lastPkInteractionTime < 30.0) {
+        [self recordStage:@"诊断 · PK候选回访延后：用户仍在浏览PK榜"];
+        return;
+    }
+    [self prunePkCandidates];
+    if (!pkCandidateIds.count) return;
+
+    NSUInteger batchSize = MIN(kPkDrainMaxPerRound, pkCandidateIds.count);
+    NSMutableArray<NSString *> *batch = [NSMutableArray arrayWithCapacity:batchSize];
+    for (NSUInteger i = 0; i < batchSize; i++) {
+        NSString *uid = pkCandidateIds[i];
+        if (!uid.length) continue;
+        [batch addObject:uid];
+    }
+    if (!batch.count) return;
+    [pkCandidateIds removeObjectsInArray:batch];
+    [pkCandidateExpireMs removeObjectsForKeys:batch];
+
+    pkDrainRunning = YES;
+    self.isScanRunning = YES;   // 借用扫描状态，让好友主页回包进入正常收取分支
+    self.lastScanStartTime = now;
+    pkLastDrainTime = now;
+    pkDrainRound++;
+    [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访 %lu 位候选好友（剩余 %lu 位）", (unsigned long)pkDrainRound, (unsigned long)batch.count, (unsigned long)pkCandidateIds.count]];
+
+    __weak typeof(self) weakSelf = self;
+    for (NSUInteger i = 0; i < batch.count; i++) {
+        NSString *uid = batch[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kPkDrainGap * (i + 1)) * NSEC_PER_SEC)), globalSerialQueueQuery, ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.enableAutoCollect) return;
+            @synchronized (strongSelf) {
+                if (pkCandidateChecked) [pkCandidateChecked addObject:uid];
+            }
+            [[AntForestManager sharedInstance] queryFriendsBubbles:uid];
+        });
+    }
+    // 本轮结束后释放扫描锁，留足收取回包时间
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(((kPkDrainGap * batch.count) + 3.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        pkDrainRunning = NO;
+        if (self.isScanRunning) self.isScanRunning = NO;
+        self.lastScanStartTime = [[NSDate date] timeIntervalSince1970];
+        [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访结束", (unsigned long)pkDrainRound]];
+    });
+}
+
 -(void)matchFriendIdAndBubbles:(id)args {
     @try {
         BOOL isTotalRankResponse = NO;
@@ -7782,52 +8053,45 @@ static BOOL oceanPlanLoggedThisRound = NO;
             NSString *opTypeLower = [opType lowercaseString];
             NSArray *firstRankList = [resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : ([dict[@"friendRanking"] isKindOfClass:NSArray.class] ? dict[@"friendRanking"] : nil);
             NSDictionary *firstRankItem = ([firstRankList.firstObject isKindOfClass:NSDictionary.class]) ? firstRankList.firstObject : nil;
-            BOOL hasTotalDatas = (resData[@"totalDatas"] != nil || dict[@"totalDatas"] != nil);
             BOOL hasFirstItemPkFields = (firstRankItem[@"challengeExpectedSettlementResult"] != nil ||
-                                         firstRankItem[@"challengeRankLevel"] != nil ||
-                                         (!hasTotalDatas && firstRankItem && [firstRankItem[@"rank"] integerValue] < 0));
-            BOOL isPkOrPvp = !isOurSilentRpc && !isHomePagePayload && !isTaskListPayload && (
-                              isStrictPkOperationName(opType) ||
+                                         firstRankItem[@"challengeRankLevel"] != nil);
+            BOOL opLooksPk = (isStrictPkOperationName(opType) ||
                               [opTypeLower containsString:@"pk"] ||
                               [opTypeLower containsString:@"pvp"] ||
                               [opTypeLower containsString:@"challenge"] ||
                               [opTypeLower containsString:@"arena"] ||
-                              [opTypeLower containsString:@"filluserrobflag"] ||
-                              hasFirstItemPkFields ||
-                              resData[@"currentEnergyPvpBattleRecord"] != nil || dict[@"currentEnergyPvpBattleRecord"] != nil ||
-                              resData[@"previousEnergyPvpBattleRecord"] != nil || dict[@"previousEnergyPvpBattleRecord"] != nil ||
-                              resData[@"accumulativeWinProgress"] != nil || dict[@"accumulativeWinProgress"] != nil ||
-                              resData[@"waitToReceiveRewardCount"] != nil || dict[@"waitToReceiveRewardCount"] != nil ||
-                              resData[@"waitToReceiveRecordCount"] != nil || dict[@"waitToReceiveRecordCount"] != nil ||
-                              resData[@"energyChallengeRank"] != nil || dict[@"energyChallengeRank"] != nil ||
-                              resData[@"energyPvpInfo"] != nil || dict[@"energyPvpInfo"] != nil ||
-                              resData[@"userPkInfo"] != nil || dict[@"userPkInfo"] != nil ||
-                              resData[@"pkRanking"] != nil || dict[@"pkRanking"] != nil ||
-                              resData[@"pkRankList"] != nil || dict[@"pkRankList"] != nil ||
-                              resData[@"pkDatas"] != nil || dict[@"pkDatas"] != nil ||
-                              resData[@"rankDisplayParamsVO"] != nil || dict[@"rankDisplayParamsVO"] != nil ||
-                              resData[@"dynamicPromoteVO"] != nil || dict[@"dynamicPromoteVO"] != nil ||
-                              resData[@"promoteLineEnergy"] != nil || dict[@"promoteLineEnergy"] != nil ||
-                              resData[@"keepLineEnergy"] != nil || dict[@"keepLineEnergy"] != nil ||
-                              resData[@"demoteLineEnergy"] != nil || dict[@"demoteLineEnergy"] != nil ||
-                              resData[@"relegateLineEnergy"] != nil || dict[@"relegateLineEnergy"] != nil ||
-                              resData[@"nextRankLevelName"] != nil || dict[@"nextRankLevelName"] != nil ||
-                              resData[@"promoteCount"] != nil || dict[@"promoteCount"] != nil ||
-                              resData[@"extendInfo"][@"rankHeadPortraitVOS"] != nil || dict[@"extendInfo"][@"rankHeadPortraitVOS"] != nil ||
-                              resData[@"rankHeadPortraitVOS"] != nil || dict[@"rankHeadPortraitVOS"] != nil ||
-                              resData[@"currentSeasonInfo"] != nil || dict[@"currentSeasonInfo"] != nil ||
-                              resData[@"seasonInfo"] != nil || dict[@"seasonInfo"] != nil ||
-                              resData[@"challengeRank"] != nil || dict[@"challengeRank"] != nil ||
-                              resData[@"pkTaskList"] != nil || dict[@"pkTaskList"] != nil ||
-                              resData[@"pkTasks"] != nil || dict[@"pkTasks"] != nil ||
+                              [opTypeLower containsString:@"filluserrobflag"]);
+            NSMutableArray<NSString *> *pkMatchedKeys = [NSMutableArray array];
+            BOOL hasStrongPkField = pkCollectMatchedKeys(resData, dict, pkStrongFieldKeys(), pkMatchedKeys);
+            // 收紧点 2：ranking/promote/season 类弱字段仅在 opType 明确是 PK/排位/挑战时才计入
+            BOOL hasWeakPkField = opLooksPk ? pkCollectMatchedKeys(resData, dict, pkWeakFieldKeys(), pkMatchedKeys) : NO;
+
+            // PK 补丁：候选采集与判定解耦——只要像 PK 榜就先收人，避免以后判定再变又把 userId 丢光
+            if (pkPayloadLooksLikePk(resData, dict, opType)) {
+                [self harvestPkCandidatesFromPayload:(dict ?: resData)];
+            }
+
+            BOOL isPkOrPvp = !isOurSilentRpc && !isHomePagePayload && !isTaskListPayload && (
+                              opLooksPk || hasFirstItemPkFields || hasStrongPkField || hasWeakPkField ||
                               (resData[@"myself"] && [resData[@"myself"][@"rank"] integerValue] > 0 && !resData[@"bubbles"] && !resData[@"wateringBubbles"] && !resData[@"userBaseInfo"]));
 
             if (isPkOrPvp) {
                 self.lastPkInteractionTime = [[NSDate date] timeIntervalSince1970];
+                NSString *pkReason = opLooksPk ? [NSString stringWithFormat:@"opType=%@", opType]
+                                  : (hasFirstItemPkFields ? [NSString stringWithFormat:@"firstRankItem=%@", (firstRankItem[@"challengeRankLevel"] ?: (firstRankItem[@"challengeExpectedSettlementResult"] ?: @"?"))]
+                                  : (hasStrongPkField ? @"strongField" : @"weakField"));
+                NSLog(@"[AntForestPort][PK-DIAG] 判定PK reason=%@ matched=%@", pkReason, pkMatchedKeys);
                 // 用户在前端 H5 手动交互 PK 榜/排位赛/挑战赛：
                 // 保持前端视图完全独立，绝不触发后台气泡匹配、任务刷新、签到、巡护等一切侧链逻辑，彻底杜绝死锁与卡顿！
                 [self recordStage:@"诊断 · 捕获PK/排位赛交互回包，保持前端视图独立，跳过自动化逻辑"];
                 return;
+            }
+
+            // PK 补丁：收到森林首页回包（说明用户已回到首页）时，安排回访 PK 榜候选好友
+            if (isHomePagePayload && pkCandidateIds.count) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self schedulePkCandidateDrain];
+                });
             }
 
             // 2. 严格识别真正的“总榜”（queryEnergyRanking + periodType=total，或包含纯净 totalDatas/friendRanking 的非PK榜单回包）：
