@@ -5,9 +5,8 @@ on:
 
 jobs:
   build:
-    # macos-14 已于 2026-11-02 退役；macos-15 默认是 arm64，免费账号常因 arm64 容量紧张
-    # 排队超时（"The job was not acquired by Runner"，约 15 分钟后被取消）。
-    # 改用 macos-15-intel（x64 宿主，同为 Xcode 16.x），产物架构仍由下面的 -target 决定。
+    # macos-14 已于 2026-11-02 退役；macos-15 默认 arm64，免费账号常因容量紧张排队超时。
+    # macos-15-intel 是 x64 宿主，产物架构仍由 Makefile 的 -target 决定。
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
@@ -17,27 +16,53 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
-      - name: 编译（arm64 + arm64e 通用 dylib）
+      - name: 清空仓库自带的预编译 dylib（关键）
+        run: |
+          echo "编译前 build/："
+          ls -l build/ || true
+          # 仓库里提交了 build/*.dylib，checkout 时间戳比源码新，
+          # make 会判定已最新而跳过编译，直接上传旧文件。必须先清掉。
+          rm -rf build
+          mkdir -p build
+          echo "已清空"
+
+      - name: 强制编译（-B 忽略时间戳）
         run: |
           DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer \
-          make build/AntForestPort-v3.2.8.dylib
+          make -B build/AntForestPort-v3.2.8.dylib
+          ls -l build/
 
-      - name: 列出产物
-        run: ls -l build/
-
-      - name: 安装 ldid 并签名 dylib（TrollFools 注入更稳妥）
-        continue-on-error: true
+      - name: 断言 PK 补丁真的进了二进制
         run: |
-          brew install ldid
-          for f in build/*.dylib; do ldid -S "$f" && echo "signed: $f"; done
+          F=build/AntForestPort-v3.2.8.dylib
+          if ! strings "$F" | grep -q 'pkDiagRecord'; then
+            echo "::error::产物里没有 pkDiagRecord，说明编译的不是含补丁的源码"
+            exit 1
+          fi
+          if ! strings "$F" | grep -q 'drainPkCandidates'; then
+            echo "::error::产物里没有 drainPkCandidates"
+            exit 1
+          fi
+          if ! strings "$F" | grep -q 'harvestPkCandidatesFromPayload'; then
+            echo "::error::产物里没有 harvestPkCandidatesFromPayload"
+            exit 1
+          fi
+          echo "补丁符号校验通过"
 
-      - name: 校验架构并计算 sha256
+      - name: 重命名为 v4 并签名
         run: |
-          lipo -info build/*.dylib
-          shasum -a 256 build/*.dylib
+          F=build/AntForestPort-v3.2.8.dylib
+          cp "$F" build/AntForestPort-pkfix-v4.dylib
+          ldid -S build/AntForestPort-pkfix-v4.dylib && echo "signed" || echo "ldid 不可用，跳过签名"
+
+      - name: 架构与校验值
+        run: |
+          lipo -info build/AntForestPort-pkfix-v4.dylib
+          shasum -a 256 build/AntForestPort-pkfix-v4.dylib
+          stat -f "字节数=%z" build/AntForestPort-pkfix-v4.dylib
 
       - uses: actions/upload-artifact@v4
         with:
-          name: AntForestPort-pkfix
-          path: build/*.dylib
+          name: AntForestPort-pkfix-v4
+          path: build/AntForestPort-pkfix-v4.dylib
           if-no-files-found: error
