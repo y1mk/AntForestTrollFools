@@ -102,7 +102,10 @@ static NSSet<NSString *> *pkRankContainerKeys(void) {
                @"friendRanking", @"totalDatas", @"pkDatas", @"pkRanking", @"pkRankList",
                @"rankList", @"rankingList", @"userRankList", @"userList", @"competitorList",
                @"challengeRankList", @"challengeRank", @"energyChallengeRank", @"rankItems",
-               @"rankDataList", @"rankHeadPortraitVOS", @"items", @"list", nil];
+               @"rankDataList", @"rankHeadPortraitVOS", @"items", @"list",
+               // v5：能量挑战榜（PK 榜）实际回包里的容器
+               @"resData", @"energyChallengeTeammateDynamic", @"rankMemberStatus", @"teammateDynamic",
+               @"challengeTeammateList", @"rankMemberList", @"memberList", @"energyChallengeMemberList", nil];
     });
     return set;
 }
@@ -1314,7 +1317,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v4）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v5）", __DATE__, __TIME__]];
         }
     }
     
@@ -7765,7 +7768,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
         pkCollectItemsFromNode(payload, 0, items);
         if (!items.count) {
-            [self pkDiagRecord:@"[PK诊断] 疑似 PK 回包但解析出 0 条候选，容器键不在白名单，需要扩键" key:@"zeroitems" limit:3];
+            NSString *pkPayloadKeys = ([payload isKindOfClass:NSDictionary.class] ? [[[payload allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"(非字典)");
+            if (pkPayloadKeys.length > 160) pkPayloadKeys = [[pkPayloadKeys substringToIndex:160] stringByAppendingString:@"…"];
+            [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 疑似 PK 回包但解析出 0 条候选（payload 键=%@），容器键不在白名单或元素里没有 userId", pkPayloadKeys] key:@"zeroitems" limit:3];
             return;
         }
         [self ensurePkCandidateStores];
@@ -7794,6 +7799,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         }
         if (added) {
             [self recordStage:[NSString stringWithFormat:@"PK榜 · 采集到 %lu 位候选好友，待回访 %lu 位", (unsigned long)added, (unsigned long)pkCandidateIds.count]];
+            // v5：采到人立刻排队回访，不再等下一轮首页回包（schedule 自带 60 秒冷却与运行互斥）
+            [self schedulePkCandidateDrain];
         } else {
             [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 解析到 %lu 条条目但未提取到新 userId（字段名可能不同，或全是自己/已回访）", (unsigned long)items.count] key:@"zeroadded" limit:3];
         }
@@ -8114,6 +8121,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                   resData[@"pkDatas"] != nil || dict[@"pkDatas"] != nil ||
                                   resData[@"pkRanking"] != nil || dict[@"pkRanking"] != nil ||
                                   resData[@"energyChallengeRank"] != nil || dict[@"energyChallengeRank"] != nil ||
+                                  resData[@"energyChallengeTeammateDynamic"] != nil || dict[@"energyChallengeTeammateDynamic"] != nil ||
+                                  resData[@"rankMemberStatus"] != nil || dict[@"rankMemberStatus"] != nil ||
                                   resData[@"challengeRank"] != nil || dict[@"challengeRank"] != nil ||
                                   resData[@"userPkInfo"] != nil || dict[@"userPkInfo"] != nil ||
                                   resData[@"rankDisplayParamsVO"] != nil || dict[@"rankDisplayParamsVO"] != nil ||
@@ -8139,7 +8148,10 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                              limit:3];
             }
             if (pkLooksPk) {
-                [self harvestPkCandidatesFromPayload:(dict ?: resData)];
+                // v5：必须传 resData 这一层。外层 dict 的键只有 ariverRpcTraceId/header/resData，
+                // resData 之前又不在白名单里，递归一步都进不去，永远采到 0 条。
+                NSDictionary *pkHarvestPayload = ([dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : (dict ?: resData));
+                [self harvestPkCandidatesFromPayload:pkHarvestPayload];
             }
 
             BOOL isPkOrPvp = !isOurSilentRpc && !isHomePagePayload && !isTaskListPayload && (
