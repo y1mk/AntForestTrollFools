@@ -1,4 +1,4 @@
-name: AntForestPort-pkfix-v8
+name: AntForestPort-pkfix-v9
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ jobs:
       - name: 校验补丁已就位
         run: |
           set -e
-          for sym in pkDiagRecord drainPkCandidates harvestPkCandidatesFromPayload allshield "PK补收 v8" markFarmPageActive isFarmPageActive logFarmSkipIfNeeded; do
+          for sym in pkDiagRecord drainPkCandidates harvestPkCandidatesFromPayload allshield "PK补收" markFarmPageActive isFarmPageActive logFarmSkipIfNeeded; do
             if ! grep -q "$sym" antforest/AntForestManager.m PortEntry.m; then
               echo "::error::缺少补丁符号：$sym"; exit 1
             fi
@@ -83,14 +83,14 @@ jobs:
             exit 1
           fi
           # 中文指纹不参与判定：strings 会丢弃非 ASCII，grep 也会受 locale 影响
-          if LC_ALL=C grep -a -q "PK补收 v8" "$DYLIB"; then
-            echo "中文指纹已命中：PK补收 v8"
+          if LC_ALL=C grep -a -q "PK补收 v" "$DYLIB"; then
+            echo "中文指纹已命中：PK补收 v*"
           else
             echo "::warning::未在二进制中匹配到中文指纹（编码问题，不影响产物可用性）"
           fi
           lipo -info "$DYLIB"
-          cp "$DYLIB" build/AntForestPort-pkfix-v8.dylib
-          shasum -a 256 build/AntForestPort-pkfix-v8.dylib
+          cp "$DYLIB" build/AntForestPort-pkfix-v9.dylib
+          shasum -a 256 build/AntForestPort-pkfix-v9.dylib
 
       - name: 上传编译日志
         if: always()
@@ -105,6 +105,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: AntForestPort-pkfix-v8
-          path: build/AntForestPort-pkfix-v8.dylib
+          name: AntForestPort-pkfix-v9
+          path: build/AntForestPort-pkfix-v9.dylib
           if-no-files-found: error
