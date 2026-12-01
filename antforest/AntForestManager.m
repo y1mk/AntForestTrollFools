@@ -15,9 +15,13 @@
 -(void)pkDiagRecord:(NSString *)message key:(NSString *)key limit:(NSUInteger)limit;
 -(void)ensurePkCandidateStores;
 -(void)harvestPkCandidatesFromPayload:(NSDictionary *)payload;
+-(NSString *)pkDescribeStructInPayload:(NSDictionary *)payload;
 -(void)prunePkCandidates;
 -(void)schedulePkCandidateDrain;
 -(void)drainPkCandidates;
+-(void)markFarmPageActive:(BOOL)foreground;
+-(BOOL)isFarmPageActive;
+-(void)logFarmSkipIfNeeded:(NSString *)reason;
 @end
 
 @implementation AntForestManager
@@ -80,18 +84,21 @@ static NSMutableSet<NSString *> *sDoubleCollectCheckedUsers = nil;
 // iOS 16 走标准 iOS15+ 包（arm64 + arm64e），本补丁不引入任何 iOS15+ 专有 API 之外的依赖。
 static NSMutableArray<NSString *> *pkCandidateIds = nil;                        // 待回访的 PK 榜候选好友
 static NSMutableDictionary<NSString *, NSNumber *> *pkCandidateExpireMs = nil;   // 候选有效期（毫秒时间戳）
-static NSMutableSet<NSString *> *pkCandidateChecked = nil;                       // 本日已回访过的候选
+static NSMutableSet<NSString *> *pkCandidateChecked = nil;                       // 本日已回访过的候选（v6：仅作统计，不再用于排除）
 static NSString *pkCandidateCheckedDay = nil;
+static NSMutableDictionary<NSString *, NSNumber *> *pkCandidateNextVisitMs = nil; // v6：下次允许回访的时间（毫秒时间戳），控制重试节奏
 static NSTimeInterval pkLastHarvestTime = 0;                                     // 最近一次采集时间
 static NSTimeInterval pkLastDrainTime = 0;                                       // 最近一次回访开始时间
 static BOOL pkDrainRunning = NO;
 static NSUInteger pkDrainRound = 0;
 
 static const NSUInteger kPkCandidateMaxPool = 200;       // 候选池上限，防止内存与请求爆炸
-static const NSUInteger kPkDrainMaxPerRound = 6;         // 每轮最多回访人数（控风控）
-static const NSTimeInterval kPkDrainGap = 1.4;           // 每位回访间隔（秒）
-static const NSTimeInterval kPkDrainCooldown = 60.0;     // 两轮之间最小间隔
+static const NSUInteger kPkDrainMaxPerRound = 12;        // 每轮最多回访人数（v6：6→12）
+static const NSTimeInterval kPkDrainGap = 1.2;           // 每位回访间隔（秒，v6：1.4→1.2）
+static const NSTimeInterval kPkDrainCooldown = 20.0;     // 两轮之间最小间隔（v6：60→20）
 static const NSTimeInterval kPkCandidateTTL = 6 * 3600;  // 候选有效期（秒）
+static const NSTimeInterval kPkCandidateRevisitGap = 30 * 60;  // v6：无罩候选的再次回访间隔（秒）
+static const NSTimeInterval kPkShieldGraceAfterEnd = 20.0;     // v6：保护罩到期后再等多少秒才回访
 static const BOOL kPkCollectWhileOnRankPage = YES;       // YES=停留在 PK 榜页面也回访；若出现页面异常改为 NO
 
 static NSSet<NSString *> *pkRankContainerKeys(void) {
@@ -116,9 +123,9 @@ static BOOL isPkRankCollectEnabled(void) {
     return [defaults boolForKey:@"enablePkRankCollect"];
 }
 
-// 递归采集榜单类结构中的候选条目（深度上限 3，只进入白名单容器键）
+// 递归采集榜单类结构中的候选条目（v7：深度上限 3→5，仍只进入白名单容器键）
 static void pkCollectItemsFromNode(id node, NSUInteger depth, NSMutableArray<NSDictionary *> *outItems) {
-    if (!node || depth > 3 || outItems.count >= kPkCandidateMaxPool) return;
+    if (!node || depth > 5 || outItems.count >= kPkCandidateMaxPool) return;
     NSSet *containers = pkRankContainerKeys();
     if ([node isKindOfClass:NSArray.class]) {
         for (id child in (NSArray *)node) {
@@ -228,7 +235,7 @@ dispatch_queue_t globalSerialQueueTest;
                     [afm queryVitalityTaskListWithForce:YES];
                     [afm claimAllVisibleRewardTaskRewardsOnWebView];
                 }
-                if (afm.enableAutoFarmTasks) {
+                if (afm.enableAutoFarmTasks && [afm isFarmPageActive]) {
                     [afm queryFarmTaskListWithForce:YES];
                     [afm claimAllVisibleFarmRewardsOnWebView];
                 }
@@ -1317,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v5）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v8）", __DATE__, __TIME__]];
         }
     }
     
@@ -3037,6 +3044,38 @@ static NSString *sLastQueriedSceneCode = nil;
     [bridge _doFlushMessageQueue:argFish1 url:urlAIFish];
 }
 
+// ===================== 芭芭农场前台守卫（v8） =====================
+// 为什么需要：farmBridge 只要绑定过一次，就只会被“森林首页回包”清空；而 PortEntry 的 isFarmResp
+// 又用 manager.farmBridge == self 兜底，导致该桥在后台被无限自我确认，农场任务与日志一直空转。
+// 这里用一个“农场页前台”标记，把农场相关的一切行为收窄到“用户确实在农场页”时才发生。
+static NSTimeInterval sFarmPageLastActiveTime = 0;
+static BOOL sFarmPageForeground = NO;
+static NSTimeInterval sFarmSkipLogLastTime = 0;
+static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内有农场数据回包（且页面可见）才算仍在农场页
+
+-(void)markFarmPageActive:(BOOL)foreground {
+    sFarmPageForeground = foreground;
+    if (foreground) {
+        sFarmPageLastActiveTime = [[NSDate date] timeIntervalSince1970];
+    }
+}
+
+-(BOOL)isFarmPageActive {
+    if (!self.farmBridge || self.farmBridge == self.jsBridge) return NO;
+    if (!sFarmPageForeground) return NO;
+    return ([[NSDate date] timeIntervalSince1970] - sFarmPageLastActiveTime) < kFarmPageActiveWindow;
+}
+
+-(void)logFarmSkipIfNeeded:(NSString *)reason {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - sFarmSkipLogLastTime < 30.0) return;
+    sFarmSkipLogLastTime = now;
+    NSString *bridgeDesc = self.farmBridge ? (self.farmBridge == self.jsBridge ? @"仅森林桥" : @"有") : @"无";
+    [self recordStage:[NSString stringWithFormat:@"[农场诊断] 跳过：%@（bridge=%@，前台=%@，最近活动=%.0fs 前）",
+                   reason ?: @"-", bridgeDesc, sFarmPageForeground ? @"是" : @"否",
+                   sFarmPageLastActiveTime > 0 ? (now - sFarmPageLastActiveTime) : -1.0]];
+}
+
 -(void)queryFarmTaskList {
     [self queryFarmTaskListWithForce:NO];
 }
@@ -3046,6 +3085,10 @@ static NSString *sLastQueriedSceneCode = nil;
     if (!self.enableAutoFarmTasks) return;
     PSDJsBridge *bridge = self.farmBridge;
     if (!bridge) return;
+    if (![self isFarmPageActive]) {   // v8：不在农场页就不发农场 RPC
+        [self logFarmSkipIfNeeded:@"不在芭芭农场页面"];
+        return;
+    }
     initDailyTaskCache();
     
     static NSTimeInterval lastQueryFarmTime = 0;
@@ -3673,7 +3716,8 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             } else if ([sceneCode containsString:@"AIFISH"]) {
                 bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isFarmScene) {
-                bridge = self.farmBridge ?: self.rewardTaskBridge ?: self.jsBridge;
+                // v8：农场任务只在实际处于农场页时执行，不再回落到森林桥“假执行”
+                bridge = [self isFarmPageActive] ? self.farmBridge : nil;
             } else if (isMonopolyScene) {
                 bridge = self.monopolyBridge;
             } else if (isLotteryScene) {
@@ -4841,7 +4885,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             
             // 仅拦截未完成的高风险任务与不可通过RPC自动完成的任务（已完成待领奖的任务绝不拦截，允许自动领奖）
             if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
-                if (!self.enableAutoFarmTasks || !self.farmBridge) continue;
+                if (!self.enableAutoFarmTasks || !self.farmBridge || ![self isFarmPageActive]) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeFarmTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
@@ -6663,6 +6707,11 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
 
 - (void)handleFarmResponse:(NSDictionary *)dict {
     if (![dict isKindOfClass:NSDictionary.class]) return;
+    if (!self.enableAutoFarmTasks) return;              // v8：面板开关真正生效，关掉就不再处理农场回包
+    if (![self isFarmPageActive]) {                     // v8：只有农场页前台才处理，后台心跳一律丢弃
+        [self logFarmSkipIfNeeded:@"收到农场回包但不在农场页面"];
+        return;
+    }
     @try {
         initDailyTaskCache();
         NSDictionary *data = dict;
@@ -7742,12 +7791,39 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         pkCandidateIds = [NSMutableArray array];
         pkCandidateExpireMs = [NSMutableDictionary dictionary];
         pkCandidateChecked = [NSMutableSet set];
+        pkCandidateNextVisitMs = [NSMutableDictionary dictionary];
     });
     NSString *today = getCurrentDateString();
     if (![pkCandidateCheckedDay isEqualToString:today]) {
         pkCandidateCheckedDay = today;
         [pkCandidateChecked removeAllObjects];
     }
+}
+
+// v7：结构普查——把回包顶层每个容器键的类型/长度打印出来，用来判断 100 人是藏在哪个键里
+-(NSString *)pkDescribeStructInPayload:(NSDictionary *)payload {
+    if (![payload isKindOfClass:NSDictionary.class]) return @"[PK诊断] PK结构普查：payload 非字典";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSArray *keys = [[payload allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *k in keys) {
+        id v = payload[k];
+        if ([v isKindOfClass:NSArray.class]) {
+            NSArray *arr = (NSArray *)v;
+            if (arr.count == 0) continue;
+            BOOL hasUid = NO;
+            for (id el in arr) {
+                if ([el isKindOfClass:NSDictionary.class] && [AntForestManager extractUserIdFromDictionary:el].length) { hasUid = YES; break; }
+            }
+            [parts addObject:[NSString stringWithFormat:@"%@=数组%lu%@", k, (unsigned long)arr.count, (hasUid ? @"(含uid)" : @"")]];
+        } else if ([v isKindOfClass:NSDictionary.class]) {
+            NSDictionary *d = (NSDictionary *)v;
+            if (d.count == 0) continue;
+            [parts addObject:[NSString stringWithFormat:@"%@=字典%lu", k, (unsigned long)d.count]];
+        }
+    }
+    NSString *joined = [parts componentsJoinedByString:@"，"];
+    if (joined.length > 460) joined = [[joined substringToIndex:460] stringByAppendingString:@"…"];
+    return [NSString stringWithFormat:@"[PK诊断] PK结构普查：%@", joined];
 }
 
 // 从 PK 榜/段位榜/能量挑战榜回包中采集好友 userId（只入独立池，绝不写入 friendsRank，避免污染 H5 排行缓存）
@@ -7761,6 +7837,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         return;
     }
     @try {
+        [self pkDiagRecord:[self pkDescribeStructInPayload:[payload isKindOfClass:NSDictionary.class] ? payload : @{}] key:@"pkstruct" limit:12];
         if (![payload isKindOfClass:NSDictionary.class]) {
             [self pkDiagRecord:@"[PK诊断] 回包不是字典，跳过 PK 采集" key:@"notdict" limit:2];
             return;
@@ -7780,7 +7857,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         for (NSDictionary *item in items) {
             NSString *uid = [AntForestManager extractUserIdFromDictionary:item];
             if (!uid.length || [uid isEqualToString:self.myUserId]) continue;
-            if ([pkCandidateChecked containsObject:uid]) continue;
+            // v6：不再按“当天已回访”永久排除，改由 pkCandidateNextVisitMs 控制重试节奏
             if ([pkCandidateIds containsObject:uid]) continue;
             NSString *name = [AntForestManager extractNameFromDictionary:item];
             if (name.length && ![self.friendsName[uid] isKindOfClass:NSDictionary.class]) {
@@ -7815,13 +7892,14 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     NSMutableArray *expired = [NSMutableArray array];
     for (NSString *uid in pkCandidateIds) {
         long long expireMs = [pkCandidateExpireMs[uid] longLongValue];
-        if (expireMs <= 0 || expireMs < nowMs || [pkCandidateChecked containsObject:uid]) {
+        if (expireMs <= 0 || expireMs < nowMs) {
             [expired addObject:uid];
         }
     }
     if (expired.count) {
         [pkCandidateIds removeObjectsInArray:expired];
         [pkCandidateExpireMs removeObjectsForKeys:expired];
+        [pkCandidateNextVisitMs removeObjectsForKeys:expired];
     }
 }
 
@@ -7849,23 +7927,59 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     [self prunePkCandidates];
     if (!pkCandidateIds.count) return;
 
-    NSUInteger batchSize = MIN(kPkDrainMaxPerRound, pkCandidateIds.count);
+    long long nowMs = (long long)(now * 1000.0);
+    // v6：与真实好友对齐。保护罩未到期的候选本回合不发请求，直接把下次回访时间推到罩到期之后；
+    // 其余候选按 kPkCandidateRevisitGap 轮转。池内成员不再“查一次即出池”，当天可持续重试。
+    NSMutableArray<NSString *> *ready = [NSMutableArray array];
+    NSUInteger shieldedCount = 0;
+    long long earliestRetryMs = 0;
+    for (NSString *uid in pkCandidateIds) {
+        if (!uid.length) continue;
+        long long nextMs = [pkCandidateNextVisitMs[uid] longLongValue];
+        if (nextMs > nowMs) continue;
+        long long shieldExp = 0;
+        @synchronized (self) {
+            shieldExp = [sShieldedFriendsExpireMs[uid] longLongValue];
+        }
+        if (shieldExp > nowMs) {
+            long long retryMs = shieldExp + (long long)(kPkShieldGraceAfterEnd * 1000.0);
+            pkCandidateNextVisitMs[uid] = @(retryMs);
+            shieldedCount++;
+            if (!earliestRetryMs || retryMs < earliestRetryMs) earliestRetryMs = retryMs;
+            continue;
+        }
+        [ready addObject:uid];
+    }
+    if (!ready.count) {
+        pkLastDrainTime = now;   // 本轮无可访对象：记时间避免后台脉冲反复重算
+        if (shieldedCount) {
+            NSDateFormatter *pkFmt = [[NSDateFormatter alloc] init];
+            pkFmt.dateFormat = @"HH:mm";
+            NSString *pkEta = [pkFmt stringFromDate:[NSDate dateWithTimeIntervalSince1970:(earliestRetryMs / 1000.0)]];
+            [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] PK候选本轮全部顺延：%lu 位仍在保护罩内，最早约 %@ 自动重试", (unsigned long)shieldedCount, pkEta] key:@"allshield" limit:6];
+        }
+        return;
+    }
+
+    NSUInteger batchSize = MIN(kPkDrainMaxPerRound, ready.count);
     NSMutableArray<NSString *> *batch = [NSMutableArray arrayWithCapacity:batchSize];
     for (NSUInteger i = 0; i < batchSize; i++) {
-        NSString *uid = pkCandidateIds[i];
+        NSString *uid = ready[i];
         if (!uid.length) continue;
         [batch addObject:uid];
     }
     if (!batch.count) return;
-    [pkCandidateIds removeObjectsInArray:batch];
-    [pkCandidateExpireMs removeObjectsForKeys:batch];
+    // v6：batch 不再从 pkCandidateIds 中移除，只登记下次可回访时间，保留到 TTL 过期
+    for (NSString *uid in batch) {
+        pkCandidateNextVisitMs[uid] = @((long long)((now + kPkCandidateRevisitGap) * 1000.0));
+    }
 
     pkDrainRunning = YES;
     self.isScanRunning = YES;   // 借用扫描状态，让好友主页回包进入正常收取分支
     self.lastScanStartTime = now;
     pkLastDrainTime = now;
     pkDrainRound++;
-    [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访 %lu 位候选好友（剩余 %lu 位）", (unsigned long)pkDrainRound, (unsigned long)batch.count, (unsigned long)pkCandidateIds.count]];
+    [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访 %lu 位候选（池内共 %lu 位，罩中顺延 %lu 位）", (unsigned long)pkDrainRound, (unsigned long)batch.count, (unsigned long)pkCandidateIds.count, (unsigned long)shieldedCount]];
 
     __weak typeof(self) weakSelf = self;
     for (NSUInteger i = 0; i < batch.count; i++) {
@@ -7884,7 +7998,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         pkDrainRunning = NO;
         if (self.isScanRunning) self.isScanRunning = NO;
         self.lastScanStartTime = [[NSDate date] timeIntervalSince1970];
-        [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访结束", (unsigned long)pkDrainRound]];
+        [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访结束（池内 %lu 位待重访）", (unsigned long)pkDrainRound, (unsigned long)pkCandidateIds.count]];
     });
 }
 
