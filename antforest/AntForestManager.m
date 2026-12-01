@@ -97,7 +97,7 @@ static const NSUInteger kPkDrainMaxPerRound = 12;        // 每轮最多回访�
 static const NSTimeInterval kPkDrainGap = 1.2;           // 每位回访间隔（秒，v6：1.4→1.2）
 static const NSTimeInterval kPkDrainCooldown = 20.0;     // 两轮之间最小间隔（v6：60→20）
 static const NSTimeInterval kPkCandidateTTL = 6 * 3600;  // 候选有效期（秒）
-static const NSTimeInterval kPkCandidateRevisitGap = 30 * 60;  // v6：无罩候选的再次回访间隔（秒）
+static const NSTimeInterval kPkCandidateRevisitGap = 5 * 60;   // v9：30 分钟→5 分钟，向真实好友的扫描节奏靠拢
 static const NSTimeInterval kPkShieldGraceAfterEnd = 20.0;     // v6：保护罩到期后再等多少秒才回访
 static const BOOL kPkCollectWhileOnRankPage = YES;       // YES=停留在 PK 榜页面也回访；若出现页面异常改为 NO
 
@@ -106,7 +106,7 @@ static NSSet<NSString *> *pkRankContainerKeys(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         set = [NSSet setWithObjects:
-               @"friendRanking", @"totalDatas", @"pkDatas", @"pkRanking", @"pkRankList",
+               @"friendRanking", @"totalData", @"totalDatas", @"pkDatas", @"pkRanking", @"pkRankList",
                @"rankList", @"rankingList", @"userRankList", @"userList", @"competitorList",
                @"challengeRankList", @"challengeRank", @"energyChallengeRank", @"rankItems",
                @"rankDataList", @"rankHeadPortraitVOS", @"items", @"list",
@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v8）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v9）", __DATE__, __TIME__]];
         }
     }
     
@@ -7844,6 +7844,21 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         }
         NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
         pkCollectItemsFromNode(payload, 0, items);
+        // v9 兜底：白名单之外，payload 顶层的数组只要元素里能提 uid 也一并收。
+        // 真机普查证明同一次回包里 totalData 就是全量 100 人，改名换姓也不该再漏。
+        if ([payload isKindOfClass:NSDictionary.class]) {
+            for (NSString *pkTopKey in payload) {
+                id pkTopVal = payload[pkTopKey];
+                if (![pkTopVal isKindOfClass:NSArray.class]) continue;
+                for (id pkEl in (NSArray *)pkTopVal) {
+                    if (items.count >= kPkCandidateMaxPool) break;
+                    if ([pkEl isKindOfClass:NSDictionary.class] &&
+                        [AntForestManager extractUserIdFromDictionary:(NSDictionary *)pkEl].length) {
+                        [items addObject:(NSDictionary *)pkEl];
+                    }
+                }
+            }
+        }
         if (!items.count) {
             NSString *pkPayloadKeys = ([payload isKindOfClass:NSDictionary.class] ? [[[payload allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"(非字典)");
             if (pkPayloadKeys.length > 160) pkPayloadKeys = [[pkPayloadKeys substringToIndex:160] stringByAppendingString:@"…"];
@@ -8605,6 +8620,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                             sShieldedFriendsExpireMs = [NSMutableDictionary dictionary];
                                         }
                                         sShieldedFriendsExpireMs[userId] = @(endMs);
+                                    }
+                                    // v9：撞到保护罩就把这个 PK 候选的下次回访时间直接推到“罩到期+宽限”。
+                                    // 原来这里只记了罩到期，下次回访仍按重访间隔排，等于白等一轮。
+                                    if (userId.length && pkCandidateIds && [pkCandidateIds containsObject:userId]) {
+                                        pkCandidateNextVisitMs[userId] = @(endMs + (long long)(kPkShieldGraceAfterEnd * 1000.0));
                                     }
                                 }
                                 static dispatch_once_t onceToken;
