@@ -24,10 +24,37 @@ jobs:
         run: |
           rm -rf build
           mkdir -p build
-          echo "已清空 build，避免仓库内旧 dylib 被 make 判定为最新而跳过编译"
+
+      - name: 可选预检（定位出错文件，不阻塞后续）
+        continue-on-error: true
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG=$(xcrun --sdk iphoneos --find clang)
+          for f in PortEntry.m antforest/AntForestManager.m; do
+            echo "=================== $f ==================="
+            "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fsyntax-only "$f" \
+              -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool \
+              -framework Foundation -framework UIKit 2>&1 | grep -E "error:|warning:" | head -30 || echo "★ 该文件无 error"
+          done
 
       - name: 强制重新编译
-        run: make -B
+        run: |
+          set -o pipefail
+          make -B 2>&1 | tee build.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::make 返回退出码 $rc"
+            echo "===== 第一条错误及上下文 ====="
+            grep -nE "error:|fatal error:|undefined symbol|duplicate symbol|ld: " build.log | head -20 || true
+            echo "===== 逐条上报 ====="
+            grep -nE "error:|fatal error:|undefined symbol|duplicate symbol" build.log | head -20 | while IFS= read -r line; do
+              echo "::error::$line"
+            done || true
+            echo "===== 日志尾部 60 行 ====="
+            tail -60 build.log
+            exit "$rc"
+          fi
+          echo "编译通过"
 
       - name: 断言产物确实是本次新编的
         run: |
@@ -41,6 +68,14 @@ jobs:
           lipo -info build/AntForestPort-v3.2.8.dylib
           cp build/AntForestPort-v3.2.8.dylib build/AntForestPort-pkfix-v8.dylib
           shasum -a 256 build/AntForestPort-pkfix-v8.dylib
+
+      - name: 上传编译日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - name: 上传产物
         uses: actions/upload-artifact@v4
