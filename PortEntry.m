@@ -7,6 +7,15 @@
 #import "antforest/AntForestManager.h"
 #import "antforest/StepSimulator.h"
 
+// v8：PortEntry 直接调用了 AntForestManager 里只在类扩展中声明的内部方法，
+// 这里补一个前置声明（category 只声明不实现，实现都在 AntForestManager.m），
+// 否则 clang 按静态类型检查会报 "no known instance method for selector"。
+@interface AntForestManager (PortPKFarmBridge)
+- (void)harvestPkCandidatesFromPayload:(NSDictionary *)payload;
+- (void)markFarmPageActive:(BOOL)foreground;
+- (BOOL)isFarmPageActive;
+@end
+
 static void (*originalViewDidLoad)(id, SEL);
 static void (*originalViewDidAppear)(id, SEL, BOOL);
 static id (*originalTransformResponseData)(id, SEL, id);
