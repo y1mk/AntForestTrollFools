@@ -25,34 +25,42 @@ jobs:
           rm -rf build
           mkdir -p build
 
-      - name: 可选预检（定位出错文件，不阻塞后续）
-        continue-on-error: true
+      - name: 逐文件语法预检（结果以 warning 形式上报，便于定位）
         run: |
+          set +e
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           CLANG=$(xcrun --sdk iphoneos --find clang)
           for f in PortEntry.m antforest/AntForestManager.m; do
-            echo "=================== $f ==================="
+            echo "=============== $f ==============="
             "$CLANG" -target arm64-apple-ios15.0 -isysroot "$SDK" -fobjc-arc -fsyntax-only "$f" \
               -Iantforest -Iantforest/Headers/PSDJsBridge -Iantforest/Headers/PSDJsBridge/Protocol -Iantforest/DebugTool \
-              -framework Foundation -framework UIKit 2>&1 | grep -E "error:|warning:" | head -30 || echo "★ 该文件无 error"
+              -framework Foundation -framework UIKit > "precheck.txt" 2>&1
+            rc=$?
+            echo "exit=$rc"
+            grep -E "error:|warning:" precheck.txt | head -20
+            grep -E "error:" precheck.txt | head -10 | while IFS= read -r l; do
+              echo "::warning::$f :: $l"
+            done
+            if [ "$rc" -eq 0 ]; then echo "★ $f 语法通过"; fi
           done
+          exit 0
 
       - name: 强制重新编译
         run: |
-          set -o pipefail
-          make -B 2>&1 | tee build.log
-          rc=${PIPESTATUS[0]}
+          set +e
+          make -B > build.log 2>&1
+          rc=$?
+          echo "make exit code = $rc"
           if [ "$rc" -ne 0 ]; then
-            echo "::error::make 返回退出码 $rc"
-            echo "===== 第一条错误及上下文 ====="
-            grep -nE "error:|fatal error:|undefined symbol|duplicate symbol|ld: " build.log | head -20 || true
-            echo "===== 逐条上报 ====="
-            grep -nE "error:|fatal error:|undefined symbol|duplicate symbol" build.log | head -20 | while IFS= read -r line; do
-              echo "::error::$line"
-            done || true
-            echo "===== 日志尾部 60 行 ====="
-            tail -60 build.log
-            exit "$rc"
+            echo "===== 命中错误关键字 ====="
+            grep -nE "error:|fatal error:|undefined symbol|duplicate symbol|ld: |Command .* failed" build.log | head -30
+            echo "===== 逐条上报为 warning ====="
+            grep -E "error:|fatal error:|undefined symbol|duplicate symbol" build.log | head -20 | while IFS= read -r l; do
+              echo "::warning::$l"
+            done
+            echo "===== 日志尾部 50 行 ====="
+            tail -50 build.log
+            exit 1
           fi
           echo "编译通过"
 
@@ -74,7 +82,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            precheck.txt
           if-no-files-found: ignore
 
       - name: 上传产物
