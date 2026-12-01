@@ -5,8 +5,10 @@ on:
 
 jobs:
   build:
-    # GitHub 已于 2026-11-02 退役 macos-14 全部标签，改用 macos-15（arm64，Xcode 16.x）
-    runs-on: macos-15
+    # macos-14 已于 2026-11-02 退役；macos-15 默认是 arm64，免费账号常因 arm64 容量紧张
+    # 排队超时（"The job was not acquired by Runner"，约 15 分钟后被取消）。
+    # 改用 macos-15-intel（x64 宿主，同为 Xcode 16.x），产物架构仍由下面的 -target 决定。
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
