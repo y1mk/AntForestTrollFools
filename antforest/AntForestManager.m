@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v17）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v18）", __DATE__, __TIME__]];
         }
     }
     
@@ -8621,18 +8621,19 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                     (dict[@"userEnergy"][@"userId"] && myUid.length && ![dict[@"userEnergy"][@"userId"] isEqualToString:myUid]) ||
                                     (resData[@"userEnergy"][@"userId"] && myUid.length && ![resData[@"userEnergy"][@"userId"] isEqualToString:myUid]);
                 
-                // v17：好友总榜里有的 uid 才是好友。自己的 uid 不在榜里；榜还没加载时也一律按“非好友”处理。
-                // 宁可多判一次“这是本人”，也不能把好友的罩错记到本人名下、再把自己的能量挡掉
-                BOOL uidIsKnownFriend = (userId.length && self.friendsRank[userId] != nil);
                 BOOL mine = !isFriendPage && (
                     (explicitUid && userId.length && myUid.length && [userId isEqualToString:myUid]) ||
                     (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"]) ||
                     // v16：本人优先阶段只发 queryHomePage（查的就是自己），这时的回包必然是本人首页。
                     // 冷启动头几秒 myUid 还空着，靠这条让 selfPriorityPending 正常释放，不再干等 2.5 秒超时
-                    (selfPriorityPending && explicitUid && !myUid.length) ||
-                    // v17：不在好友总榜里的 uid 当本人处理（自己各 id 格式、榜单未加载时都走这条）
-                    (explicitUid && !uidIsKnownFriend)
+                    (selfPriorityPending && explicitUid && !myUid.length)
                 );
+                // v18：再用本回包自带的登录 UID 判一次本人。loginUserBaseInfo 恒等于当前登录账号，
+                // 不依赖 lastKnownUserId 持久化（注入环境下那个值不可靠，还可能残留旧账号）。
+                // 页面 uid 与登录 uid 相同，这一包就是本人首页，与 isFriendPage 无关
+                if (!mine && loginUid.length && userId.length && [userId isEqualToString:loginUid]) {
+                    mine = YES;
+                }
                 // v13：冷启动后 myUserId 可能短暂为空（lastKnownUserId 没落盘），此时用登录 UID 也能认出自己。
                 // 不加这一层，自己的回包会被当好友页，撞上自己的保护罩直接 return，把这一包的能量整个丢掉
                 if (!mine && explicitUid && !isFriendPage && userId.length && myUid.length && [userId isEqualToString:myUid]) {
@@ -8651,11 +8652,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 //判断是否有能量保护罩
                 // v15：myUid 为空说明还不知道谁是本人。此时比对没有意义，罩还会被记到错误的人名下，
                 // 也会因为下面的 return 丢掉整包泡泡。直接不判罩、不 return，泡泡按自身 userId 照常收
-                // v17：只有好友总榜里确有其人的 uid 才判罩；自己不在榜里，直接跳过
-                if (!mine && explicitUid && myUid.length && !uidIsKnownFriend) {
-                    [self pkDiagRecord:[NSString stringWithFormat:@"[保护罩诊断] 不判罩：页面uid=%@ 不在好友榜（本人uid=%@ 登录uid=%@ op=%@）", userId, myUid, loginUid ?: @"-", opType ?: @"-"] key:@"shieldskip" limit:3];
-                }
-                if (!mine && explicitUid && myUid.length && uidIsKnownFriend) {
+                if (!mine && explicitUid && myUid.length) {
                     NSArray *pArr = [dict objectForKey:@"usingUserProps"] ?: [dict objectForKey:@"usingUserPropsNew"];
                     if (pArr) {
                         for (NSDictionary *dic in pArr) {
