@@ -92,7 +92,7 @@ static NSTimeInterval pkLastDrainTime = 0;                                      
 static BOOL pkDrainRunning = NO;
 static NSUInteger pkDrainRound = 0;
 
-static const NSUInteger kPkCandidateMaxPool = 200;       // 候选池上限，防止内存与请求爆炸
+static const NSUInteger kPkCandidateMaxPool = 100;       // v10：200→100，对齐 PK 榜真实人数，防止无关回包把池子灌爆
 static const NSUInteger kPkDrainMaxPerRound = 12;        // 每轮最多回访人数（v6：6→12）
 static const NSTimeInterval kPkDrainGap = 1.2;           // 每位回访间隔（秒，v6：1.4→1.2）
 static const NSTimeInterval kPkDrainCooldown = 20.0;     // 两轮之间最小间隔（v6：60→20）
@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v9）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v11）", __DATE__, __TIME__]];
         }
     }
     
@@ -6528,11 +6528,21 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             NSInteger foodLimit = [subFarm[@"foodInTroughLimit"] respondsToSelector:@selector(integerValue)] ? [subFarm[@"foodInTroughLimit"] integerValue] : 180;
             NSInteger countdown = [subFarm[@"countdown"] respondsToSelector:@selector(integerValue)] ? [subFarm[@"countdown"] integerValue] : 0;
             
+            // v11：食盆字段缺失时不下判定——很多庄园回包并不带 foodInTrough/countdown，
+            // 一律当 0 处理会把「没数据」误判成「饭盆空闲」，进而重复投喂
+            BOOL hasTroughFields = (subFarm[@"foodInTrough"] != nil) || (subFarm[@"countdown"] != nil);
             // 真实判定：食盆余粮满了，或者倒计时大于0且盆内有粮，才算真正进食中
             BOOL isEating = (foodInTrough >= foodLimit) || (countdown > 0 && foodInTrough > 0);
-            self.isManorChickenEating = isEating;
+            if (hasTroughFields) self.isManorChickenEating = isEating;
             
-            if (isEating) {
+            // v11：喂食检测整体半小时一次。原来每个庄园回包都判定一遍，
+            // 投喂请求发出、服务端状态还没更新的那段空窗里会被反复判成「饭盆空闲」而重复投喂
+            static NSTimeInterval lastManorFeedCheckTime = 0;
+            NSTimeInterval feedCheckNow = [[NSDate date] timeIntervalSince1970];
+            BOOL manorFeedCheckDue = hasTroughFields && (feedCheckNow - lastManorFeedCheckTime >= 1800.0);
+            if (manorFeedCheckDue) lastManorFeedCheckTime = feedCheckNow;
+            
+            if (manorFeedCheckDue && isEating) {
                 NSInteger hours = countdown / 3600;
                 NSInteger minutes = (countdown % 3600) / 60;
                 NSInteger seconds = countdown % 60;
@@ -6548,7 +6558,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
                         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：小鸡正在进食中（背包存量 %ldg），暂无需喂食", (long)foodStock]];
                     }
                 }
-            } else {
+            } else if (manorFeedCheckDue) {
                 NSLog(@"🐔 [蚂蚁庄园·小鸡状态] 饭盆空闲 | 盆内:%ld/%ldg | 饲料存量:%ldg", (long)foodInTrough, (long)foodLimit, (long)foodStock);
                 if (foodStock >= 180) {
                     [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：检测到小鸡饭盆空闲（盆内 %ldg / 背包存量 %ldg），正在自动投喂 180g 饲料...", (long)foodInTrough, (long)foodStock]];
@@ -6647,7 +6657,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         }
         
         // G. 投喂小鸡回包处理 (feedAnimal)
-        if ([opType containsString:@"feedAnimal"] && ([resData[@"memo"] isEqualToString:@"SUCCESS"] || [dict[@"memo"] isEqualToString:@"SUCCESS"] || [resData[@"resultCode"] isEqualToString:@"100"] || [dict[@"resultCode"] isEqualToString:@"100"] || resData[@"foodStock"] != nil)) {
+        if ([opType containsString:@"feedAnimal"] && ([resData[@"memo"] isEqualToString:@"SUCCESS"] || [dict[@"memo"] isEqualToString:@"SUCCESS"] || [resData[@"resultCode"] isEqualToString:@"100"] || [dict[@"resultCode"] isEqualToString:@"100"])) {
             self.isManorChickenEating = YES;
             NSInteger curFood = [resData[@"foodStock"] integerValue];
             if (curFood > 0 || resData[@"foodStock"] != nil) {
@@ -7774,6 +7784,9 @@ static BOOL pkCollectMatchedKeys(NSDictionary *resData, NSDictionary *dict, NSAr
 // PK 榜候选采集的触发条件（与“是否拦截侧链”的判定完全解耦）
 static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSString *opType) {
     NSString *opLower = [opType lowercaseString];
+    // v10：takeLook 是「找能量/巡护」的回包，结构上和 PK 榜高度重合（同样带 rankDisplayParamsVO），
+    // 但语义不是榜单。它每轮带一批不同的好友，会把候选池从 100 人的榜灌到 159 人，必须单独排除。
+    if ([opLower containsString:@"takelook"]) return NO;
     if (isStrictPkOperationName(opType) || [opLower containsString:@"pk"] || [opLower containsString:@"pvp"] ||
         [opLower containsString:@"challenge"] || [opLower containsString:@"filluserrobflag"] ||
         [opLower containsString:@"arena"]) {
@@ -7846,7 +7859,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         pkCollectItemsFromNode(payload, 0, items);
         // v9 兜底：白名单之外，payload 顶层的数组只要元素里能提 uid 也一并收。
         // 真机普查证明同一次回包里 totalData 就是全量 100 人，改名换姓也不该再漏。
-        if ([payload isKindOfClass:NSDictionary.class]) {
+        if (items.count == 0 && [payload isKindOfClass:NSDictionary.class]) {
             for (NSString *pkTopKey in payload) {
                 id pkTopVal = payload[pkTopKey];
                 if (![pkTopVal isKindOfClass:NSArray.class]) continue;
@@ -7994,7 +8007,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     self.lastScanStartTime = now;
     pkLastDrainTime = now;
     pkDrainRound++;
-    [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访 %lu 位候选（池内共 %lu 位，罩中顺延 %lu 位）", (unsigned long)pkDrainRound, (unsigned long)batch.count, (unsigned long)pkCandidateIds.count, (unsigned long)shieldedCount]];
+    [self recordStage:[NSString stringWithFormat:@"PK榜 · 回访 %lu 位候选（池内共 %lu 位，罩中顺延 %lu 位）", (unsigned long)batch.count, (unsigned long)pkCandidateIds.count, (unsigned long)shieldedCount]];
 
     __weak typeof(self) weakSelf = self;
     for (NSUInteger i = 0; i < batch.count; i++) {
@@ -8013,7 +8026,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         pkDrainRunning = NO;
         if (self.isScanRunning) self.isScanRunning = NO;
         self.lastScanStartTime = [[NSDate date] timeIntervalSince1970];
-        [self recordStage:[NSString stringWithFormat:@"PK榜 · 第 %lu 轮回访结束（池内 %lu 位待重访）", (unsigned long)pkDrainRound, (unsigned long)pkCandidateIds.count]];
+        [self recordStage:[NSString stringWithFormat:@"PK榜 · 回访结束（池内 %lu 位待重访）", (unsigned long)pkCandidateIds.count]];
     });
 }
 
