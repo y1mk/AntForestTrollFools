@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v13）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v14）", __DATE__, __TIME__]];
         }
     }
     
@@ -8592,6 +8592,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     userId = dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"][@"userId"];
                 }
                 
+                // v14：区分「回包自己说了是谁」和「下面对 loginUid 的兜底猜测」。兜底值不能用来判保护罩，
+                // 否则好友的罩会被记到本人名下，日志也会打成自己的昵称
+                BOOL explicitUid = (userId.length > 0);
                 if (!userId.length) {
                     userId = loginUid ?: self.myUserId;
                 }
@@ -8605,24 +8608,23 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     self.friendsName[userId] = dName;
                 }
                 
-                // 3. 严格判定是否为本人首页：
-                // 如果回包为好友页面（包含 nextAction=="Friend"，或者 userBaseInfo/userEnergy 且不等于本人 UID），则绝非本人首页
-                BOOL isFriendPage = [resData[@"nextAction"] isEqualToString:@"Friend"] || 
-                                    [dict[@"nextAction"] isEqualToString:@"Friend"] ||
-                                    (dict[@"userBaseInfo"][@"userId"] && self.myUserId.length && ![dict[@"userBaseInfo"][@"userId"] isEqualToString:self.myUserId]) ||
-                                    (resData[@"userBaseInfo"][@"userId"] && self.myUserId.length && ![resData[@"userBaseInfo"][@"userId"] isEqualToString:self.myUserId]) ||
-                                    (dict[@"userEnergy"][@"userId"] && self.myUserId.length && ![dict[@"userEnergy"][@"userId"] isEqualToString:self.myUserId]) ||
-                                    (resData[@"userEnergy"][@"userId"] && self.myUserId.length && ![resData[@"userEnergy"][@"userId"] isEqualToString:self.myUserId]);
+                // 3. 判定是否为本人首页
+                // v14：nextAction 只是 H5 的页面跳转提示，查自己首页时同样会带 "Friend"，
+                // 拿它判「好友页」会把自己的回包当好友，撞上自己的罩就在下面直接 return，连自己的能量一起丢掉。
+                // 现在只看回包明确给出的 uid，冷启动时用 loginUid 兜底。
+                NSString *myUid = self.myUserId.length ? self.myUserId : loginUid;
+                BOOL isFriendPage = (dict[@"userBaseInfo"][@"userId"] && myUid.length && ![dict[@"userBaseInfo"][@"userId"] isEqualToString:myUid]) ||
+                                    (resData[@"userBaseInfo"][@"userId"] && myUid.length && ![resData[@"userBaseInfo"][@"userId"] isEqualToString:myUid]) ||
+                                    (dict[@"userEnergy"][@"userId"] && myUid.length && ![dict[@"userEnergy"][@"userId"] isEqualToString:myUid]) ||
+                                    (resData[@"userEnergy"][@"userId"] && myUid.length && ![resData[@"userEnergy"][@"userId"] isEqualToString:myUid]);
                 
                 BOOL mine = !isFriendPage && (
-                    (userId.length && self.myUserId.length && [userId isEqualToString:self.myUserId]) ||
+                    (explicitUid && userId.length && myUid.length && [userId isEqualToString:myUid]) ||
                     (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"])
                 );
                 // v13：冷启动后 myUserId 可能短暂为空（lastKnownUserId 没落盘），此时用登录 UID 也能认出自己。
                 // 不加这一层，自己的回包会被当好友页，撞上自己的保护罩直接 return，把这一包的能量整个丢掉
-                if (!mine && userId.length && !isFriendPage &&
-                    ((self.myUserId.length && [userId isEqualToString:self.myUserId]) ||
-                     (loginUid.length && [userId isEqualToString:loginUid]))) {
+                if (!mine && explicitUid && !isFriendPage && userId.length && myUid.length && [userId isEqualToString:myUid]) {
                     mine = YES;
                 }
                 
@@ -8636,7 +8638,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 }
                 
                 //判断是否有能量保护罩
-                if (!mine) {
+                if (!mine && explicitUid) {
                     NSArray *pArr = [dict objectForKey:@"usingUserProps"] ?: [dict objectForKey:@"usingUserPropsNew"];
                     if (pArr) {
                         for (NSDictionary *dic in pArr) {
