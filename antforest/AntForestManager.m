@@ -6406,28 +6406,25 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
          "  }, 200);"
          "  __afpHit = 'bag';"
          "}"
-         "// C. 查找是否有独立的饲料袋 DOM（严格排除抽屉、弹窗与跳转链接）"
-         "const all = Array.from(document.querySelectorAll('*'));"
-         "for(const el of all){"
-         "  if(el.closest && el.closest('.ant-drawer, [class*=\"drawer\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"task\"], [role=\"dialog\"], ul, ol')) continue;"
-         "  if(el.tagName==='A' || (el.closest && el.closest('a[href]'))) continue;"
+         "// C. 精确筛候选（避免遍历全量 * 触发 WebKit 脚本超时）"
+         "const rawCand = document.querySelectorAll('[class*=\"feed\"],[class*=\"food\"],[class*=\"stock\"],[aria-label*=\"喂\"],[aria-label*=\"饲料\"]');"
+         "let candIdx = 0;"
+         "for(const el of rawCand){"
+         "  if(++candIdx > 200) break;"
          "  const r = el.getBoundingClientRect();"
-         "  if(r.width>0 && r.height>0 && r.top > H*0.70 && r.left > W*0.60){"
-         "    const t = (el.innerText||el.textContent||'').trim();"
-         "    const cls = (el.className||'').toString().toLowerCase();"
-         "    const aria = (el.getAttribute('aria-label')||'').toLowerCase();"
-         "    if(t.indexOf('领')>=0 || t.indexOf('赚')>=0 || t.indexOf('商城')>=0 || t.indexOf('买')>=0) continue;"
-         "    if(t==='投喂' || t==='喂食' || t==='喂小鸡' || t.includes('饲料') || cls.includes('feed') || cls.includes('food') || cls.includes('stock') || aria.includes('喂食') || aria.includes('饲料')){"
-         "      sendTouch(el, 'touchstart', r.left+r.width/2, r.top+r.height/2);"
-         "      sendTouch(el, 'touchend', r.left+r.width/2, r.top+r.height/2);"
-         "      __afpHit = 'btn'; break;"
-         "    }"
-         "  }"
+         "  if(!(r.width>0 && r.height>0 && r.top > H*0.70 && r.left > W*0.60)) continue;"
+         "  if(el.tagName==='A' || (el.closest && el.closest('a[href]'))) continue;"
+         "  if(el.closest && el.closest('.ant-drawer, [class*=\"drawer\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"task\"], [role=\"dialog\"], ul, ol')) continue;"
+         "  const t = (el.innerText||el.textContent||'').trim();"
+         "  if(t.indexOf('领')>=0 || t.indexOf('赚')>=0 || t.indexOf('商城')>=0 || t.indexOf('买')>=0) continue;"
+         "  sendTouch(el, 'touchstart', r.left+r.width/2, r.top+r.height/2);"
+         "  sendTouch(el, 'touchend', r.left+r.width/2, r.top+r.height/2);"
+         "  __afpHit = 'btn'; break;"
          "}"
-         "}catch(e){ return 'err:'+String(e); } return __afpHit; })()"
+         "}catch(e){ return 'err:'+(e&&e.name?e.name+'/':'')+(e&&e.message?e.message:String(e)); } return __afpHit; })()"
          completion:^(id res, NSError *err) {
              if (err) {
-                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@", err.localizedDescription]];
+                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@ (domain=%@ code=%ld)", err.localizedDescription, err.domain, (long)err.code]];
              } else if (res && res != [NSNull null]) {
                  [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本返回 %@", res]];
              }
@@ -8680,6 +8677,14 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 if (!mine && explicitUid && !isFriendPage && userId.length && myUid.length && [userId isEqualToString:myUid]) {
                     mine = YES;
                 }
+                // v19b：isFriendPage 只凭「某个 userBaseInfo 的 uid 与 myUid 不同」就成立，而好友页回包里
+                // 常混着一份属于自己的 userBaseInfo。此时 isFriendPage=YES、但回包明确的 userId 就是本人，
+                // 若不在这里把 mine 拉回来，就会把自己的保护罩记成好友的，并 return 丢掉整包自己的能量。
+                if (!mine && explicitUid && userId.length &&
+                    ((myUid.length && [userId isEqualToString:myUid]) || (loginUid.length && [userId isEqualToString:loginUid]))) {
+                    mine = YES;
+                    [self recordStage:[NSString stringWithFormat:@"诊断 · 本人兜底命中（uid:%@，isFriendPage=%d）", userId, (int)isFriendPage]];
+                }
                 
                 if (self.enableAutoRevive && !mine && userId.length) {
                     NSDictionary *userInfo = [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
@@ -8739,7 +8744,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                     if (!friendName.length) {
                                         friendName = @"好友";
                                     }
-                                    [self recordStage:[NSString stringWithFormat:@"好友“%@”开启了能量保护罩，已跳过", friendName]];
+                                    [self recordStage:[NSString stringWithFormat:@"好友“%@”（uid:%@）开启了能量保护罩，已跳过", friendName, userId]];
                                 }
                                 [self advanceTakeLookForFriend:userId];
                                 return;
