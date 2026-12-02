@@ -22,6 +22,8 @@
 -(void)markFarmPageActive:(BOOL)foreground;
 -(BOOL)isFarmPageActive;
 -(void)logFarmSkipIfNeeded:(NSString *)reason;
+-(void)executeManorScriptOnWebViewBase:(NSString *)js completion:(void (^)(id, NSError *))completion;
+-(void)executeManorScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion;
 @end
 
 @implementation AntForestManager
@@ -1324,7 +1326,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v18）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v19）", __DATE__, __TIME__]];
         }
     }
     
@@ -5564,7 +5566,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 #pragma mark - 蚂蚁庄园全自动模块
 
-- (void)executeManorScriptOnWebView:(NSString *)js {
+- (void)executeManorScriptOnWebViewBase:(NSString *)js completion:(void (^)(id, NSError *))completion {
     if (!js.length) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableSet *targets = [NSMutableSet set];
@@ -5620,12 +5622,26 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         for (id target in targets) {
             if ([target respondsToSelector:evalSel]) {
                 @try {
-                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(target, evalSel, js, ^(__unused id res, __unused NSError *err) {
+                    ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(target, evalSel, js, ^(id res, NSError *err) {
+                        if (completion) {
+                            @try { completion(res, err); } @catch (NSException *ex) {}
+                        }
                     });
                 } @catch (NSException *e) {}
             }
         }
+        if (completion && targets.count == 0) {
+            @try { completion(nil, [NSError errorWithDomain:@"AntForestPortManor" code:1 userInfo:@{NSLocalizedDescriptionKey:@"未找到庄园 WebView"}]); } @catch (NSException *ex) {}
+        }
     });
+}
+
+- (void)executeManorScriptOnWebView:(NSString *)js {
+    [self executeManorScriptOnWebView:js completion:nil];
+}
+
+- (void)executeManorScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion {
+    [self executeManorScriptOnWebViewBase:js completion:completion];
 }
 
 - (void)signManorDaily {
@@ -6277,6 +6293,22 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     if (now - lastFeedTime < 4.0) return;
     lastFeedTime = now;
     
+    // v19：投喂动作跨进程冷却。原 4 秒防抖只在进程内，挡不住多路入口（定时体检 / 回包判定 /
+    // 任务流程）在同一秒内各自触发；落盘后即使进程重启也不会重复投喂
+    NSString *manorFeedAttemptKey = @"lastManorFeedAttemptMs";
+    long long manorFeedNowMs = (long long)(now * 1000.0);
+    long long manorFeedLastMs = [[NSUserDefaults standardUserDefaults] longLongForKey:manorFeedAttemptKey];
+    if (manorFeedLastMs > 0 && manorFeedNowMs >= manorFeedLastMs && (manorFeedNowMs - manorFeedLastMs) < 1200000LL) {
+        static NSTimeInterval lastCooldownLogTime = 0;
+        if (now - lastCooldownLogTime > 300) {
+            lastCooldownLogTime = now;
+            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂冷却中（距上次 %lld 分钟），跳过本次投喂", (manorFeedNowMs - manorFeedLastMs) / 60000LL]];
+        }
+        return;
+    }
+    [[NSUserDefaults standardUserDefaults] setObject:@(manorFeedNowMs) forKey:manorFeedAttemptKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    
     // 1. 投喂前，先关闭抽屉面板，确保院子小鸡与饲料袋完全暴露
     [self closeManorTaskPanelOnWebView];
     
@@ -6311,7 +6343,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     
     // 2. 界面触控模拟：针对 Canvas 与饲料袋精准投喂
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self executeManorScriptOnWebView:@"(()=>{try{"
+        [self executeManorScriptOnWebView:@"(()=>{let __afpHit = 'none';try{"
          "function sendTouch(target, type, x, y){"
          "  if(!target) return;"
          "  let t = null;"
@@ -6372,6 +6404,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
          "      }, 60);"
          "    }, 60);"
          "  }, 200);"
+         "  __afpHit = 'bag';"
          "}"
          "// C. 查找是否有独立的饲料袋 DOM（严格排除抽屉、弹窗与跳转链接）"
          "const all = Array.from(document.querySelectorAll('*'));"
@@ -6383,14 +6416,22 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
          "    const t = (el.innerText||el.textContent||'').trim();"
          "    const cls = (el.className||'').toString().toLowerCase();"
          "    const aria = (el.getAttribute('aria-label')||'').toLowerCase();"
+         "    if(t.indexOf('领')>=0 || t.indexOf('赚')>=0 || t.indexOf('商城')>=0 || t.indexOf('买')>=0) continue;"
          "    if(t==='投喂' || t==='喂食' || t==='喂小鸡' || t.includes('饲料') || cls.includes('feed') || cls.includes('food') || cls.includes('stock') || aria.includes('喂食') || aria.includes('饲料')){"
          "      sendTouch(el, 'touchstart', r.left+r.width/2, r.top+r.height/2);"
          "      sendTouch(el, 'touchend', r.left+r.width/2, r.top+r.height/2);"
-         "      break;"
+         "      __afpHit = 'btn'; break;"
          "    }"
          "  }"
          "}"
-         "}catch(e){console.error(e);}})();"];
+         "}catch(e){ return 'err:'+String(e); } return __afpHit; })()"
+         completion:^(id res, NSError *err) {
+             if (err) {
+                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@", err.localizedDescription]];
+             } else if (res && res != [NSNull null]) {
+                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本返回 %@", res]];
+             }
+         }];
     });
 }
 
