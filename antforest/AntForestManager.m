@@ -1040,15 +1040,7 @@ static NSInteger reviveDailyCount(void) {
 }
 
 - (void)updateWaterFriendListFromResponse:(NSDictionary *)dict {
-    // v17：好友总榜（queryEnergyRanking）的回包，任何时候都用来填 friendsRank。
-    // 保护罩判定要靠它区分「好友」和「本人」——榜里没有的 uid 一律不当好友处理
-    NSString *rankOpLower = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: @""].lowercaseString;
-    NSDictionary *rankResData = [dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : nil;
-    if (!rankOpLower.length) {
-        rankOpLower = [NSString stringWithFormat:@"%@", rankResData[@"operationType"] ?: @""].lowercaseString;
-    }
-    BOOL isRankReply = [rankOpLower containsString:@"queryenergyranking"];
-    if (!waterFriendRefreshPending && !isRankReply) return;
+    if (!waterFriendRefreshPending) return;
     NSArray *contacts = [dict[@"contactsDicArray"] isKindOfClass:NSArray.class] ? dict[@"contactsDicArray"] : nil;
     if (contacts.count) {
         for (NSDictionary *contact in contacts) {
@@ -1060,8 +1052,7 @@ static NSInteger reviveDailyCount(void) {
     NSArray *rankings = [resData[@"totalDatas"] isKindOfClass:NSArray.class] ? resData[@"totalDatas"] : nil;
     if (!rankings.count) rankings = [resData[@"friendRanking"] isKindOfClass:NSArray.class] ? resData[@"friendRanking"] : nil;
     if (!rankings.count) return;
-    // v17：小回包（如 PK 榜片段、好友页片段）不清全量，避免把好友总榜覆盖成残缺数据
-    if (rankings.count >= 30) [self.friendsRank removeAllObjects];
+    [self.friendsRank removeAllObjects];
     for (NSDictionary *ranking in rankings) {
         NSString *uid = [AntForestManager extractUserIdFromDictionary:ranking];
         if (uid.length) {
@@ -8402,18 +8393,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     self.myUserId = curUid;
                     [self recordStage:@"本人账户已识别"];
                 }
-                // v17：罩表里不在好友总榜的条目，多半是本人各种 id 格式的历史残留，清掉避免找能量一直跳过自己
-                if (self.friendsRank.count > 0) {
-                    @synchronized (self) {
-                        if (sShieldedFriendsExpireMs.count > 0) {
-                            NSMutableArray *shieldDrop = [NSMutableArray array];
-                            for (NSString *shieldKey in sShieldedFriendsExpireMs.allKeys) {
-                                if (self.friendsRank[shieldKey] == nil) [shieldDrop addObject:shieldKey];
-                            }
-                            if (shieldDrop.count) [sShieldedFriendsExpireMs removeObjectsForKeys:shieldDrop];
-                        }
-                    }
-                }
+
                 // v13：认证 UID 立即落盘，否则进程被系统回收后冷启动的前十几秒认不出自己
                 [[NSUserDefaults standardUserDefaults] setObject:curUid forKey:@"lastKnownUserId"];
                 [[NSUserDefaults standardUserDefaults] synchronize];
@@ -8672,6 +8652,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 // v15：myUid 为空说明还不知道谁是本人。此时比对没有意义，罩还会被记到错误的人名下，
                 // 也会因为下面的 return 丢掉整包泡泡。直接不判罩、不 return，泡泡按自身 userId 照常收
                 // v17：只有好友总榜里确有其人的 uid 才判罩；自己不在榜里，直接跳过
+                if (!mine && explicitUid && myUid.length && !uidIsKnownFriend) {
+                    [self pkDiagRecord:[NSString stringWithFormat:@"[保护罩诊断] 不判罩：页面uid=%@ 不在好友榜（本人uid=%@ 登录uid=%@ op=%@）", userId, myUid, loginUid ?: @"-", opType ?: @"-"] key:@"shieldskip" limit:3];
+                }
                 if (!mine && explicitUid && myUid.length && uidIsKnownFriend) {
                     NSArray *pArr = [dict objectForKey:@"usingUserProps"] ?: [dict objectForKey:@"usingUserPropsNew"];
                     if (pArr) {
@@ -8910,7 +8893,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                 }
                                 [collectedWateringBids addObject:bid];
                                 
-                                NSString *targetUid = (mine || [bizType containsString:@"animal"]) ? (self.myUserId.length ? self.myUserId : userId) : (userId ?: self.myUserId);
+                                // v17：赠能/巡护一律用回包自身 uid，不再依赖 mine 猜测，避免误判时收到自己名下
+                                NSString *targetUid = userId.length ? userId : (self.myUserId ?: @"");
                                 [self recordStage:[NSString stringWithFormat:@"发现赠能/巡护能量（%@g，ID：%@）并自动收取", fullEnergy, bid]];
                                 dispatch_async(globalSerialQueueCollect, ^{
                                     [[AntForestManager sharedInstance] collectBubbles:targetUid bubblesId:bid];
