@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v12）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v13）", __DATE__, __TIME__]];
         }
     }
     
@@ -8393,7 +8393,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     self.myUserId = curUid;
                     [self recordStage:@"本人账户已识别"];
                 }
+                // v13：认证 UID 立即落盘，否则进程被系统回收后冷启动的前十几秒认不出自己
                 [[NSUserDefaults standardUserDefaults] setObject:curUid forKey:@"lastKnownUserId"];
+                [[NSUserDefaults standardUserDefaults] synchronize];
             }
             
             // 巡护动物能量球成功回包校验 (支持新版 collectMonopolyCreatureEnergy 与经典 collectAnimalRobEnergy)
@@ -8616,9 +8618,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     (userId.length && self.myUserId.length && [userId isEqualToString:self.myUserId]) ||
                     (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"])
                 );
-                // v12：uid 明确是自己时钉死为 mine。否则回包带 nextAction=Friend 之类结构会被判成好友页，
-                // 撞上自己的保护罩就在下面提前 return，连自己的能量一起收不到
-                if (!mine && userId.length && self.myUserId.length && [userId isEqualToString:self.myUserId]) {
+                // v13：冷启动后 myUserId 可能短暂为空（lastKnownUserId 没落盘），此时用登录 UID 也能认出自己。
+                // 不加这一层，自己的回包会被当好友页，撞上自己的保护罩直接 return，把这一包的能量整个丢掉
+                if (!mine && userId.length && !isFriendPage &&
+                    ((self.myUserId.length && [userId isEqualToString:self.myUserId]) ||
+                     (loginUid.length && [userId isEqualToString:loginUid]))) {
                     mine = YES;
                 }
                 
