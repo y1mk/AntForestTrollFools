@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v14）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v16）", __DATE__, __TIME__]];
         }
     }
     
@@ -8569,6 +8569,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                         self.myUserId = loginUid;
                         [self recordStage:@"本人账户已识别"];
                         [[NSUserDefaults standardUserDefaults] setObject:loginUid forKey:@"lastKnownUserId"];
+                        // v15：同样立即落盘，否则进程被回收后下次冷启动要重新识别一遍，头十秒又没有本人 UID
+                        [[NSUserDefaults standardUserDefaults] synchronize];
                     }
                 }
                 
@@ -8620,7 +8622,10 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 
                 BOOL mine = !isFriendPage && (
                     (explicitUid && userId.length && myUid.length && [userId isEqualToString:myUid]) ||
-                    (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"])
+                    (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"]) ||
+                    // v16：本人优先阶段只发 queryHomePage（查的就是自己），这时的回包必然是本人首页。
+                    // 冷启动头几秒 myUid 还空着，靠这条让 selfPriorityPending 正常释放，不再干等 2.5 秒超时
+                    (selfPriorityPending && explicitUid && !myUid.length)
                 );
                 // v13：冷启动后 myUserId 可能短暂为空（lastKnownUserId 没落盘），此时用登录 UID 也能认出自己。
                 // 不加这一层，自己的回包会被当好友页，撞上自己的保护罩直接 return，把这一包的能量整个丢掉
@@ -8638,7 +8643,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 }
                 
                 //判断是否有能量保护罩
-                if (!mine && explicitUid) {
+                // v15：myUid 为空说明还不知道谁是本人。此时比对没有意义，罩还会被记到错误的人名下，
+                // 也会因为下面的 return 丢掉整包泡泡。直接不判罩、不 return，泡泡按自身 userId 照常收
+                if (!mine && explicitUid && myUid.length) {
                     NSArray *pArr = [dict objectForKey:@"usingUserProps"] ?: [dict objectForKey:@"usingUserPropsNew"];
                     if (pArr) {
                         for (NSDictionary *dic in pArr) {
