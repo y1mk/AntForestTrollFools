@@ -1324,7 +1324,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v11）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v12）", __DATE__, __TIME__]];
         }
     }
     
@@ -2240,6 +2240,16 @@ static BOOL isSafeRewardTask(NSString *taskType, NSString *title) {
     
     // 明确不做领奖励中的“进入新版保护地”跳转任务
     if ([lowerTitle containsString:@"新版保护地"] || [lowerTitle containsString:@"进入新版保护地"]) {
+        return NO;
+    }
+    
+    // v12：森林寻宝里带【限时】的任务要在对应时段手动实时参加，finishTask RPC 走不通，彻底忽略
+    if ([lowerTitle containsString:@"【限时】"] || [lowerTitle containsString:@"[限时]"] || [lowerTitle containsString:@"（限时）"] || [lowerTitle containsString:@"(限时)"]) {
+        return NO;
+    }
+    // v12：“去淘宝签到领红包”要跳淘宝 App 内授权，插件每次都不成功，彻底忽略
+    if (([lowerTitle containsString:@"淘宝"] && ([lowerTitle containsString:@"红包"] || [lowerTitle containsString:@"签到"])) ||
+        [lowerType containsString:@"taobao_sign"] || [lowerType containsString:@"tbsign"]) {
         return NO;
     }
     
@@ -7963,6 +7973,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     long long earliestRetryMs = 0;
     for (NSString *uid in pkCandidateIds) {
         if (!uid.length) continue;
+        // v12：池子里若混进自己（旧版本残留），永远不参与 PK 回访，避免把自己的能量当好友处理
+        if (self.myUserId.length && [uid isEqualToString:self.myUserId]) continue;
         long long nextMs = [pkCandidateNextVisitMs[uid] longLongValue];
         if (nextMs > nowMs) continue;
         long long shieldExp = 0;
@@ -8604,6 +8616,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     (userId.length && self.myUserId.length && [userId isEqualToString:self.myUserId]) ||
                     (!dict[@"userBaseInfo"] && !dict[@"userEnergy"] && !resData[@"userBaseInfo"] && !resData[@"userEnergy"])
                 );
+                // v12：uid 明确是自己时钉死为 mine。否则回包带 nextAction=Friend 之类结构会被判成好友页，
+                // 撞上自己的保护罩就在下面提前 return，连自己的能量一起收不到
+                if (!mine && userId.length && self.myUserId.length && [userId isEqualToString:self.myUserId]) {
+                    mine = YES;
+                }
                 
                 if (self.enableAutoRevive && !mine && userId.length) {
                     NSDictionary *userInfo = [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
