@@ -6297,7 +6297,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     // 任务流程）在同一秒内各自触发；落盘后即使进程重启也不会重复投喂
     NSString *manorFeedAttemptKey = @"lastManorFeedAttemptMs";
     long long manorFeedNowMs = (long long)(now * 1000.0);
-    long long manorFeedLastMs = [[NSUserDefaults standardUserDefaults] longLongForKey:manorFeedAttemptKey];
+    long long manorFeedLastMs = (long long)[[NSUserDefaults standardUserDefaults] doubleForKey:manorFeedAttemptKey];
     if (manorFeedLastMs > 0 && manorFeedNowMs >= manorFeedLastMs && (manorFeedNowMs - manorFeedLastMs) < 1200000LL) {
         static NSTimeInterval lastCooldownLogTime = 0;
         if (now - lastCooldownLogTime > 300) {
