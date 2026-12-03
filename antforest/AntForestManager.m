@@ -56,6 +56,14 @@ static NSMutableArray<NSString *> *deferredFriendRankIds = nil;
 static NSArray<NSString *> *deferredRankedFriendIds = nil;
 static NSString *lastWaterScheduledMinute = nil;
 static BOOL waterRunning = NO;
+// v30：浇水期间全局停收。浇水直接从能量池扣，先收再浇等于白收；0 点刚过时最明显。
+// 用时间兜底：浇水任务卡死超过 15 分钟自动放行，绝不永久停收。
+static NSTimeInterval sWaterGateStartedAt = 0;
+static BOOL afWaterGateActive(void) {
+    if (!waterRunning) return NO;
+    if (sWaterGateStartedAt > 0 && ([[NSDate date] timeIntervalSince1970] - sWaterGateStartedAt) > 900.0) return NO;
+    return YES;
+}
 static BOOL waterAwaitingHome = NO;
 static BOOL waterAwaitingLimit = NO;
 static BOOL waterAwaitingTransfer = NO;
@@ -825,6 +833,7 @@ static NSInteger reviveDailyCount(void) {
 - (void)waterStopWithReason:(NSString *)reason {
     if (!waterRunning) return;
     waterRunning = NO;
+    sWaterGateStartedAt = 0;
     waterAwaitingHome = waterAwaitingLimit = waterAwaitingTransfer = NO;
     waterRequestToken++;
     [self recordStage:[NSString stringWithFormat:@"浇水 · 任务结束：%@", reason]];
@@ -945,6 +954,7 @@ static NSInteger reviveDailyCount(void) {
     if (!friends.count) { [self recordStage:@"浇水 · 未选择好友"]; return; }
     if (!self.jsBridge) { [self recordStage:@"浇水 · H5 Bridge 未连接"]; return; }
     waterRunning = YES;
+    sWaterGateStartedAt = [[NSDate date] timeIntervalSince1970];
     waterQueue = friends;
     waterQueueIndex = 0;
     waterRunReason = reason ?: @"手动浇水";
@@ -1350,7 +1360,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v28）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v30）", __DATE__, __TIME__]];
         }
     }
     
@@ -1961,6 +1971,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
 static NSTimeInterval lastMyBubblesQueryTime = 0;
 
 -(void)queryMyBubbles {
+    if (afWaterGateActive()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - lastMyBubblesQueryTime < 10.0) return;
     lastMyBubblesQueryTime = now;
@@ -2011,6 +2022,7 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     NSString *userId = [uid isKindOfClass:NSString.class] ? uid : [uid description];
     NSString *bubbleIds = [bids isKindOfClass:NSString.class] ? bids : [bids description];
     if (!self.enableAutoCollect || !userId.length || !bubbleIds.length) return;
+    if (afWaterGateActive()) return;   // v30：浇水期间任何气泡都不收
     if (!self.myUserId.length) {
         [self recordStage:@"诊断 · 收取跳过：本人账户尚未识别"];
         return;
@@ -2839,6 +2851,7 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 }
 
 -(void)queryVitalityTaskListWithForce:(BOOL)force {
+    if (afWaterGateActive()) return;   // v30：浇水期间不领奖励
     BOOL isWithinActive = isWithinTaskActiveHours();
     BOOL isSignedToday = NO;
     initDailyTaskCache();
@@ -7576,6 +7589,16 @@ static BOOL oceanPlanLoggedThisRound = NO;
 
 -(void)autoCollectBubblesWithRush:(BOOL)isRush {
     @try {
+        // v30：浇水期间不收取——浇水扣的是能量池，先收后浇等于把刚收的又浇出去
+        if (afWaterGateActive()) {
+            static NSTimeInterval sLastWaterGateLogAt = 0;
+            NSTimeInterval nowGate = [[NSDate date] timeIntervalSince1970];
+            if (nowGate - sLastWaterGateLogAt > 60.0) {
+                sLastWaterGateLogAt = nowGate;
+                [self recordStage:@"浇水进行中，已暂停收取，浇完后自动恢复"];
+            }
+            return;
+        }
         [self checkAndResetTodayEnergyIfNeeded];
         [self probeAndRestoreBridges];
         if (!self.enableAutoCollect || (!self.jsBridge && !self.oceanBridge)) {
@@ -8263,6 +8286,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 
 // 轻量入口：节流后延时进入实际回访；可由首页回包、后台脉冲、扫描结束多处调用
 -(void)schedulePkCandidateDrain {
+    if (afWaterGateActive()) return;   // v30：浇水期间不排 PK 回访
     if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
     // v24：用户正在农场/庄园/海洋页时，PK 回访让行，避免抢占这些页面的 RPC 与回包
     // v25：后台轮询自己的农场/庄园/海洋回包也会刷新这个时间戳，若无上限，PK 回访会被永久按住
@@ -8285,6 +8309,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 }
 
 -(void)drainPkCandidates {
+    if (afWaterGateActive()) return;   // v30：浇水期间不回访 PK 候选
     if (!self.enableAutoCollect || !isPkRankCollectEnabled() || !self.jsBridge) return;
     // v24：农场/庄园/海洋页活跃期间，不让 PK 回访抢占
     // v25：同 schedule 处，连续让行满 8 次强制放行一轮
@@ -9192,6 +9217,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     id remainEnergy = [bubble objectForKey:@"remainEnergy"];
                     
                     //可收取直接收取
+                    // v30：浇水期间不打印也不发起收取，避免日志报"已收"其实被跳过
+                    if (afWaterGateActive()) continue;
                     if([[bubble objectForKey:@"collectStatus"] isEqualToString:@"AVAILABLE"] && bUserId.length && bid.length){
                         [bidArr addObject:bid];
                         NSString *friendName = [self friendDisplayNameForUser:bUserId];
