@@ -106,6 +106,9 @@ static const NSTimeInterval kPkCandidateRevisitGap = 5 * 60;   // v9：30 分钟
 static const NSTimeInterval kPkShieldGraceAfterEnd = 20.0;     // v6：保护罩到期后再等多少秒才回访
 static const NSTimeInterval kPkNonForestYieldWindow = 45.0;    // v24：收到农场/庄园/海洋回包后，PK 回访让行 45 秒
 static NSTimeInterval sNonForestPageLastActiveTime = 0;        // v24：最近一次收到非森林页（农场/庄园/海洋）回包的时间
+static NSTimeInterval sLastSelfQueryAt = 0;                    // v25：queryHomePage（本人首页）请求发出时间
+static NSUInteger sPkYieldStreak = 0;                          // v25：PK 连续让行计数，满 8 次强制放行一轮
+static NSTimeInterval sManorFeedRpcSentAt = 0;                 // v25：庄园投喂 RPC 发出时间，用于区分「RPC 已发出」与「纯 DOM 失败」
 
 // v24：农场/庄园/海洋的回包处理入口调用一次，作为“用户正在这些页面”的依据
 static void noteNonForestPageActivity(void) {
@@ -1336,7 +1339,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v24）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v25）", __DATE__, __TIME__]];
         }
     }
     
@@ -1950,6 +1953,7 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - lastMyBubblesQueryTime < 10.0) return;
     lastMyBubblesQueryTime = now;
+    sLastSelfQueryAt = now;   // v25：本人优先窗口兜底的起算点
     
     [self recordStage:@"请求本人首页（含赠能）"];
     [[AntForestManager sharedLock] lock];
@@ -3073,13 +3077,39 @@ static NSString *sLastQueriedSceneCode = nil;
 // 这里用一个“农场页前台”标记，把农场相关的一切行为收窄到“用户确实在农场页”时才发生。
 static NSTimeInterval sFarmPageLastActiveTime = 0;
 static BOOL sFarmPageForeground = NO;
+static NSTimeInterval sFarmPageActiveSince = 0;   // v25：本次进入“农场前台”的起点，用于限制最长活跃时长
+static NSTimeInterval sFarmRestartBlockUntil = 0; // v25：连续活跃到上限后，强制冷静期结束时间
 static NSTimeInterval sFarmSkipLogLastTime = 0;
 static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内有农场数据回包（且页面可见）才算仍在农场页
 
 -(void)markFarmPageActive:(BOOL)foreground {
+    NSTimeInterval nowF = [[NSDate date] timeIntervalSince1970];
+    // v25：森林首页回包会立刻把前台标记清成 NO，而同一秒内农场回包又把它立起来，
+    // 两者拉锯的表现就是日志里反复出现「bridge=有，前台=否，最近活动=1s 前」。
+    // 30 秒内的“离开农场”一律视为抖动，不生效；真正离开后由 120 秒活动窗口自然过期。
+    if (!foreground && sFarmPageLastActiveTime > 0 && (nowF - sFarmPageLastActiveTime) < 30.0) {
+        return;
+    }
+    if (foreground) {
+        // v25：连续活跃到上限后进入 120 秒冷静期，期间不再接受“前台”标记，
+        // 避免回包自己给自己续期、农场任务在森林首页永久空转。
+        if (sFarmRestartBlockUntil > 0 && nowF < sFarmRestartBlockUntil) return;
+        // v25：农场数据回包会不断给自己续期，最长只允许连续活跃 180 秒，
+        // 否则森林首页上的农场入口数据会让农场任务永远“看起来在前台”，又回到 v8 描述的空转。
+        if (!sFarmPageForeground || sFarmPageActiveSince <= 0) {
+            sFarmPageActiveSince = nowF;
+        } else if (nowF - sFarmPageActiveSince > 180.0) {
+            sFarmPageForeground = NO;
+            sFarmPageActiveSince = 0;
+            sFarmRestartBlockUntil = nowF + 120.0;
+            return;
+        }
+    } else {
+        sFarmPageActiveSince = 0;
+    }
     sFarmPageForeground = foreground;
     if (foreground) {
-        sFarmPageLastActiveTime = [[NSDate date] timeIntervalSince1970];
+        sFarmPageLastActiveTime = nowF;
     }
 }
 
@@ -3097,7 +3127,8 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
 
 -(void)logFarmSkipIfNeeded:(NSString *)reason {
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - sFarmSkipLogLastTime < 30.0) return;
+    // v25：跳过原因本身没有信息量（用户不在农场页是常态），节流从 30 秒提到 90 秒
+    if (now - sFarmSkipLogLastTime < 90.0) return;
     sFarmSkipLogLastTime = now;
     NSString *bridgeDesc = self.farmBridge ? (self.farmBridge == self.jsBridge ? @"仅森林桥" : @"有") : @"无";
     [self recordStage:[NSString stringWithFormat:@"[农场诊断] 跳过：%@（bridge=%@，前台=%@，最近活动=%.0fs 前）",
@@ -6408,6 +6439,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
         // 真实标准底层 RPC: com.alipay.antfarm.feedAnimal
         NSString *feedArg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.feedAnimal\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"animalType\":\"CHICK\",\"canMock\":true,\"farmId\":\"%@\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"1.8.2302070202.46\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", farmId ?: @"", timeStamp, randNum];
         [bridge _doFlushMessageQueue:feedArg url:url];
+        sManorFeedRpcSentAt = now;   // v25：DOM 报错时用它判断投喂是否其实已经发出去了
         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂 RPC 已发出（farmId=%@，%@）", farmId.length ? farmId : @"空", (bridge == self.jsBridge ? @"共用桥" : @"独立桥")]];
         
         // 真实标准底层状态同步: com.alipay.antfarm.syncAnimalStatus
@@ -6519,8 +6551,23 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
     NSString *js = [self manorFeedDomJSString];
     [self executeManorScriptOnWebView:js completion:^(id res, NSError *err) {
         if (err) {
-            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@ (domain=%@ code=%ld)", err.localizedDescription, err.domain, (long)err.code]];
-            if (!isRetry && [err.domain isEqualToString:@"WKErrorDomain"]) {
+            // v25：code=4 是 JS 语法/运行时异常，重试一次必然还是错，纯属刷日志；
+            // 只有 code=1/3（WebView 失效或未找到）才值得重新解析后重试。
+            BOOL isJSError = ([err.domain isEqualToString:@"WKErrorDomain"] && err.code == 4);
+            BOOL rpcSentRecently = (sManorFeedRpcSentAt > 0 && ([[NSDate date] timeIntervalSince1970] - sManorFeedRpcSentAt) < 15.0);
+            static NSTimeInterval sLastManorDomErrLog = 0;
+            NSTimeInterval nowDom = [[NSDate date] timeIntervalSince1970];
+            if (nowDom - sLastManorDomErrLog > 60.0) {
+                sLastManorDomErrLog = nowDom;
+                if (rpcSentRecently) {
+                    [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 拖拽未命中，改由 RPC 投喂（不影响进食）(code=%ld)", (long)err.code]];
+                } else {
+                    [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@ (domain=%@ code=%ld)%@",
+                                   err.localizedDescription, err.domain, (long)err.code,
+                                   isJSError ? [NSString stringWithFormat:@" %@", err.userInfo] : @""]];
+                }
+            }
+            if (!isRetry && !isJSError && [err.domain isEqualToString:@"WKErrorDomain"]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                     [self runManorFeedDomScript:YES];
                 });
@@ -6883,6 +6930,27 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
 - (void)handleFarmResponse:(NSDictionary *)dict {
     if (![dict isKindOfClass:NSDictionary.class]) return;
     if (!self.enableAutoFarmTasks) return;              // v8：面板开关真正生效，关掉就不再处理农场回包
+    // v25：农场回包的结构只打在 NSLog 里，导出的收取日志看不到；v24 加的「回包归类」判断一直没命中，
+    // 说明 isFarmByDataEarly 那六个键可能根本不是这一版服务端的键名。这里把真实键名写进常规日志。
+    {
+        static NSTimeInterval sLastFarmKeysStageLog = 0;
+        NSTimeInterval nowFK = [[NSDate date] timeIntervalSince1970];
+        if (nowFK - sLastFarmKeysStageLog > 60.0) {
+            sLastFarmKeysStageLog = nowFK;
+            NSDictionary *fkData = ([dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : dict);
+            NSMutableArray *fkDataKeys = [NSMutableArray array];
+            for (id k in fkData.allKeys) {
+                if ([k isKindOfClass:NSString.class] && fkDataKeys.count < 12) [fkDataKeys addObject:k];
+            }
+            NSMutableArray *fkTopKeys = [NSMutableArray array];
+            for (id k in dict.allKeys) {
+                if ([k isKindOfClass:NSString.class] && fkTopKeys.count < 5) [fkTopKeys addObject:k];
+            }
+            [self recordStage:[NSString stringWithFormat:@"[农场诊断] 回包结构：resData键=%@｜外层键=%@",
+                           fkDataKeys.count ? [fkDataKeys componentsJoinedByString:@","] : @"空",
+                           fkTopKeys.count ? [fkTopKeys componentsJoinedByString:@","] : @"空"]];
+        }
+    }
     if (![self isFarmPageActive]) {                     // v8：只有农场页前台才处理，后台心跳一律丢弃
         [self logFarmSkipIfNeeded:@"收到农场回包但不在农场页面"];
         return;
@@ -8101,9 +8169,16 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 -(void)schedulePkCandidateDrain {
     if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
     // v24：用户正在农场/庄园/海洋页时，PK 回访让行，避免抢占这些页面的 RPC 与回包
+    // v25：后台轮询自己的农场/庄园/海洋回包也会刷新这个时间戳，若无上限，PK 回访会被永久按住
     if (sNonForestPageLastActiveTime > 0 && ([[NSDate date] timeIntervalSince1970] - sNonForestPageLastActiveTime) < kPkNonForestYieldWindow) {
-        [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage" limit:4];
-        return;
+        if (sPkYieldStreak >= 8) {
+            sPkYieldStreak = 0;
+            [self pkDiagRecord:@"[PK诊断] 连续让行已满 8 次，本轮强制放行一次" key:@"yieldcap" limit:2];
+        } else {
+            sPkYieldStreak++;
+            [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage" limit:4];
+            return;
+        }
     }
     if (!self.jsBridge || pkDrainRunning || self.isScanRunning) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -8116,9 +8191,16 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 -(void)drainPkCandidates {
     if (!self.enableAutoCollect || !isPkRankCollectEnabled() || !self.jsBridge) return;
     // v24：农场/庄园/海洋页活跃期间，不让 PK 回访抢占
+    // v25：同 schedule 处，连续让行满 8 次强制放行一轮
     if (sNonForestPageLastActiveTime > 0 && ([[NSDate date] timeIntervalSince1970] - sNonForestPageLastActiveTime) < kPkNonForestYieldWindow) {
-        [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage2" limit:4];
-        return;
+        if (sPkYieldStreak >= 8) {
+            sPkYieldStreak = 0;
+            [self pkDiagRecord:@"[PK诊断] 连续让行已满 8 次，本轮强制放行一次" key:@"yieldcap2" limit:2];
+        } else {
+            sPkYieldStreak++;
+            [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage2" limit:4];
+            return;
+        }
     }
     if (pkDrainRunning || self.isScanRunning) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -8813,6 +8895,16 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     mine = YES;
                     [self recordStage:[NSString stringWithFormat:@"诊断 · 本人兜底命中（uid:%@，isFriendPage=%d）", userId, (int)isFriendPage]];
                 }
+                // v25：本人优先阶段只发了 queryHomePage，这一包在逻辑上必然是本人首页。
+                // 一旦它被判成好友页，就会掉进下面的保护罩分支直接 return，本人优先只能等 2.5 秒超时，
+                // 表现就是每轮「请求本人首页」→「好友🍂开启保护罩」→「本人首页回包超时」三连。
+                // 这里给 3 秒窗口兜底：本人请求刚发出的那一包，无论 userBaseInfo 写成什么，一律按本人处理。
+                if (!mine && explicitUid && selfPriorityPending && sLastSelfQueryAt > 0 &&
+                    ([[NSDate date] timeIntervalSince1970] - sLastSelfQueryAt) < 3.0) {
+                    mine = YES;
+                    [self recordStage:[NSString stringWithFormat:@"诊断 · 本人优先窗口兜底（uid:%@，myUid:%@，isFriendPage=%d）",
+                                   userId, myUid.length ? myUid : @"空", (int)isFriendPage]];
+                }
                 
                 if (self.enableAutoRevive && !mine && userId.length) {
                     NSDictionary *userInfo = [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
@@ -8872,7 +8964,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                     if (!friendName.length) {
                                         friendName = @"好友";
                                     }
-                                    [self recordStage:[NSString stringWithFormat:@"好友“%@”（uid:%@）开启了能量保护罩，已跳过", friendName, userId]];
+                                    [self recordStage:[NSString stringWithFormat:@"好友“%@”（uid:%@，myUid:%@）开启了能量保护罩，已跳过", friendName, userId, myUid.length ? myUid : @"空"]];
                                 }
                                 [self advanceTakeLookForFriend:userId];
                                 return;
