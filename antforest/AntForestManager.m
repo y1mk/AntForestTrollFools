@@ -24,6 +24,9 @@
 -(void)logFarmSkipIfNeeded:(NSString *)reason;
 -(void)executeManorScriptOnWebViewBase:(NSString *)js completion:(void (^)(id, NSError *))completion;
 -(void)executeManorScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion;
+-(NSString *)manorFeedDomJSString;
+-(void)runManorFeedDomScript:(BOOL)isRetry;
+-(void)checkAndRunManorAutomationsForce:(BOOL)force;
 @end
 
 @implementation AntForestManager
@@ -1326,7 +1329,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v21）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v22）", __DATE__, __TIME__]];
         }
     }
     
@@ -5577,7 +5580,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         
         // 1. 如果有绑定的 manorBridge，提取其 webView
         id mb = self.manorBridge;
-        if (mb && mb != self.jsBridge) {
+        if (mb) {   // v22：共用桥同样能取到 contentView 里的 WebView，不再整条路径放弃
             if ([mb respondsToSelector:@selector(contentView)]) {
                 id cv = [mb contentView];
                 if (cv && [cv respondsToSelector:evalSel]) [targets addObject:cv];
@@ -6334,6 +6337,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         // 真实标准底层 RPC: com.alipay.antfarm.feedAnimal
         NSString *feedArg = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antfarm.feedAnimal\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"animalType\":\"CHICK\",\"canMock\":true,\"farmId\":\"%@\",\"requestType\":\"NORMAL\",\"sceneCode\":\"ANTFARM\",\"source\":\"H5\",\"version\":\"1.8.2302070202.46\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", farmId ?: @"", timeStamp, randNum];
         [bridge _doFlushMessageQueue:feedArg url:url];
+        [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂 RPC 已发出（farmId=%@，%@）", farmId.length ? farmId : @"空", (bridge == self.jsBridge ? @"共用桥" : @"独立桥")]];
         
         // 真实标准底层状态同步: com.alipay.antfarm.syncAnimalStatus
         NSString *syncUserId = self.myUserId;
@@ -6351,9 +6355,15 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         }
     }
     
-    // 2. 界面触控模拟：针对 Canvas 与饲料袋精准投喂
+    // 2. 界面触控模拟：针对 Canvas 与饲料袋精准投喂（失败自动重试一次）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        [self executeManorScriptOnWebView:@"(()=>{let __afpHit = 'none';try{"
+        [self runManorFeedDomScript:NO];
+    });
+}
+
+// v22：把喂食 DOM 脚本抽成独立方法，便于在 WebView 失效（WKErrorDomain code=3/code=1）时重新解析后重试
+- (NSString *)manorFeedDomJSString {
+    return @"(()=>{let __afpHit = 'none';try{"
          "function sendTouch(target, type, x, y){"
          "  if(!target) return;"
          "  let t = null;"
@@ -6431,15 +6441,25 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
          "  sendTouch(el, 'touchend', r.left+r.width/2, r.top+r.height/2);"
          "  __afpHit = 'btn'; break;"
          "}"
-         "}catch(e){ return 'err:'+(e&&e.name?e.name+'/':'')+(e&&e.message?e.message:String(e)); } return __afpHit; })()"
-         completion:^(id res, NSError *err) {
-             if (err) {
-                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@ (domain=%@ code=%ld)", err.localizedDescription, err.domain, (long)err.code]];
-             } else if (res && res != [NSNull null]) {
-                 [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本返回 %@", res]];
-             }
-         }];
-    });
+         "}catch(e){ return 'err:'+(e&&e.name?e.name+'/':'')+(e&&e.message?e.message:String(e)); } return __afpHit; })()";
+}
+
+- (void)runManorFeedDomScript:(BOOL)isRetry {
+    NSString *js = [self manorFeedDomJSString];
+    [self executeManorScriptOnWebView:js completion:^(id res, NSError *err) {
+        if (err) {
+            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本异常 %@ (domain=%@ code=%ld)", err.localizedDescription, err.domain, (long)err.code]];
+            if (!isRetry && [err.domain isEqualToString:@"WKErrorDomain"]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(900 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    [self runManorFeedDomScript:YES];
+                });
+            }
+            return;
+        }
+        if (res && res != [NSNull null]) {
+            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：DOM 喂食脚本返回 %@", res]];
+        }
+    }];
 }
 
 - (void)collectManorChickenManurePot:(NSString *)potNo {
