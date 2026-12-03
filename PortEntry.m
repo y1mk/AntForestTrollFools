@@ -3021,9 +3021,19 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
     BOOL isManorByUrl = ctrlUrl && [AntForestManager isManorURL:ctrlUrl];
     BOOL isFarmByUrl = ctrlUrl && isFarmURL(ctrlUrl);
 
+    // v24：带农场专属数据的回包必须先认定为农场，绝不能因为桥仍是森林桥就被判成森林回包——
+    // 否则 farmBridge 会被反复清空，农场任务永远不生效（真机日志里的“bridge=无”就是这么来的）。
+    BOOL isFarmByDataEarly = (resData[@"manureFactory"] || dict[@"manureFactory"] ||
+                              resData[@"signTaskInfo"] || dict[@"signTaskInfo"] ||
+                              resData[@"balloonCooper"] || dict[@"balloonCooper"] ||
+                              resData[@"helpFarmChannelConfig"] || dict[@"helpFarmChannelConfig"] ||
+                              resData[@"subplotsActivityList"] || dict[@"subplotsActivityList"] ||
+                              resData[@"indexDeliveryList"] || dict[@"indexDeliveryList"]);
+
     // 森林首页绝对优先保护：若是森林首页URL或已绑定的森林首页Bridge（且未发生向庄园/农场的明确跳转），100%锁定为森林，绝不被农场/庄园判定截胡！
+    // v24：但只要回包自带农场专属数据，就不再按森林处理。
     BOOL isForest = NO;
-    if (isForestByUrl || (isKnownForestBridge && !isManorByUrl && !isFarmByUrl) || isForestResponse(value)) {
+    if (!isFarmByDataEarly && (isForestByUrl || (isKnownForestBridge && !isManorByUrl && !isFarmByUrl) || isForestResponse(value))) {
         if (!isManorByUrl && !isFarmByUrl) {
             isForest = YES;
         }
@@ -3049,6 +3059,14 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
                              resData[@"indexDeliveryList"] || dict[@"indexDeliveryList"] ||
                              ((isFarmByUrl || manager.farmBridge == self) && (resData[@"taskList"] || dict[@"taskList"] || resData[@"limitedTimeChallenge"] || dict[@"limitedTimeChallenge"])));
         isFarmResp = !isManor && (isFarmByUrl || isFarmByData || (manager.farmBridge == self));
+        if (isFarmResp || isFarmByDataEarly) {
+            static NSTimeInterval sLastFarmClassifyLog = 0;
+            NSTimeInterval nowFC = [[NSDate date] timeIntervalSince1970];
+            if (nowFC - sLastFarmClassifyLog > 20.0) {
+                sLastFarmClassifyLog = nowFC;
+                [manager recordStage:[NSString stringWithFormat:@"[农场诊断] 回包归类：数据农场=%@，URL农场=%@，归属=%@，桥=%@", isFarmByDataEarly ? @"是" : @"否", isFarmByUrl ? @"是" : @"否", isFarmResp ? @"农场" : @"其他", (manager.farmBridge == self) ? @"当前桥" : @"非农场桥"]];
+            }
+        }
         // v8：只有带农场 URL 或农场专属数据（manureFactory/taskList/limitedTimeChallenge 等）的回包
         // 才刷新“农场页前台”标记；仅靠 farmBridge==self 兜底的回包不刷新，避免桥在后台永久保活。
         if (isFarmResp && (isFarmByUrl || isFarmByData)) {
