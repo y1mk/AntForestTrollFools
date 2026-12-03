@@ -3052,9 +3052,16 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
         // v8：只有带农场 URL 或农场专属数据（manureFactory/taskList/limitedTimeChallenge 等）的回包
         // 才刷新“农场页前台”标记；仅靠 farmBridge==self 兜底的回包不刷新，避免桥在后台永久保活。
         if (isFarmResp && (isFarmByUrl || isFarmByData)) {
-            UIView *fkHostView = portBridgeHostView(self);
-            if (portViewIsOnScreen(fkHostView)) {
+            if (isFarmByUrl) {
+                // v19c：bridge 的当前 URL 明确是农场页，直接认定在前台。hitTest 在容器嵌套、
+                // 弹窗覆盖或 WebView 离屏复用时容易误判，一旦误判，120 秒活动窗口就再也不会续期，
+                // 农场任务便会表现为「一直扫描却始终不在对应页面」
                 [(id)manager markFarmPageActive:YES];
+            } else {
+                UIView *fkHostView = portBridgeHostView(self);
+                if (portViewIsOnScreen(fkHostView)) {
+                    [(id)manager markFarmPageActive:YES];
+                }
             }
         }
 
