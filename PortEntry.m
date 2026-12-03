@@ -2702,7 +2702,7 @@ static void portViewDidAppear(id self, SEL _cmd, BOOL animated) {
             }
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-            [manager checkAndRunManorAutomations];
+            [(id)manager checkAndRunManorAutomationsForce:YES];
         });
     }
     addLogButton(self, revealLeaf);
@@ -3107,7 +3107,7 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
                 manager.manorBridge = self;
                 [manager recordStage:@"蚂蚁庄园 · 已绑定庄园 H5 Bridge"];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-                    [manager checkAndRunManorAutomations];
+                    [(id)manager checkAndRunManorAutomationsForce:YES];
                 });
             }
             [manager handleManorResponse:dict ?: resData];
