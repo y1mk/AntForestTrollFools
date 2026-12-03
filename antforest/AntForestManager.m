@@ -1326,7 +1326,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v19）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v20）", __DATE__, __TIME__]];
         }
     }
     
@@ -3074,7 +3074,7 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
 
 -(BOOL)isFarmPageActive {
     if (!self.farmBridge) return NO;
-    // v19c：农场与森林可能共用同一个 H5 桥（farmBridge == jsBridge）。原来这里直接把共用桥判成
+    // v20：农场与森林可能共用同一个 H5 桥（farmBridge == jsBridge）。原来这里直接把共用桥判成
     // 「不在农场页」，导致农场任务在共用桥上永远发不出 RPC，表现为「一直在扫描但完不成」。
     // 现在改由「前台标记 + 120 秒活动窗口」决定，页面是否真在农场由 PortEntry 的 URL 判定把关。
     if (!sFarmPageForeground) return NO;
