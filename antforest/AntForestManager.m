@@ -27,6 +27,8 @@
 -(NSString *)manorFeedDomJSString;
 -(void)runManorFeedDomScript:(BOOL)isRetry;
 -(void)checkAndRunManorAutomationsForce:(BOOL)force;
+-(void)executeForestScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion;
+-(void)triggerPkRankLazyLoadOnWebView;
 @end
 
 @implementation AntForestManager
@@ -1339,7 +1341,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v25）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v27）", __DATE__, __TIME__]];
         }
     }
     
@@ -5149,7 +5151,12 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 }
 
 -(void)handleOceanTaskListResponse:(id)args {
-    noteNonForestPageActivity();   // v24：出现海洋回包即视为正在海洋页，PK 回访让行
+    // v26：原来只要出现海洋回包就认为用户在海洋页，但森林首页里的海洋入口、以及插件自己的
+    // 定时查询同样会带回包，结果人在首页 PK 也被一直让行。真正的“在海洋页”判据是海洋桥
+    // 独立于森林桥（与第 3003 / 5236 / 3285 行等处一致）。
+    if (self.oceanBridge && self.oceanBridge != self.jsBridge) {
+        noteNonForestPageActivity();
+    }
     if (![args isKindOfClass:NSDictionary.class]) return;
     @try {
         initDailyTaskCache();
@@ -5746,6 +5753,68 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 
 - (void)executeManorScriptOnWebView:(NSString *)js {
     [self executeManorScriptOnWebView:js completion:nil];
+}
+
+// v27：森林桥上的通用 JS 执行器。庄园那个执行器会主动跳过森林首页 URL，不能拿来做首页的事
+- (void)executeForestScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion {
+    if (!js.length) return;
+    id bridge = self.jsBridge;
+    if (!bridge) {
+        if (completion) {
+            @try { completion(nil, [NSError errorWithDomain:@"AntForestPortPK" code:1 userInfo:@{NSLocalizedDescriptionKey: @"森林桥不可用"}]); } @catch (NSException *ex) {}
+        }
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SEL evalSel = @selector(evaluateJavaScript:completionHandler:);
+        NSMutableArray *targets = [NSMutableArray array];
+        if ([bridge respondsToSelector:@selector(contentView)]) {
+            id cv = ((id (*)(id, SEL))objc_msgSend)(bridge, @selector(contentView));
+            if (cv && [cv respondsToSelector:evalSel]) [targets addObject:cv];
+            if ([cv respondsToSelector:@selector(webView)]) {
+                id wv = ((id (*)(id, SEL))objc_msgSend)(cv, @selector(webView));
+                if (wv && [wv respondsToSelector:evalSel]) [targets addObject:wv];
+            }
+        }
+        if ([bridge respondsToSelector:@selector(webView)]) {
+            id wv = ((id (*)(id, SEL))objc_msgSend)(bridge, @selector(webView));
+            if (wv && [wv respondsToSelector:evalSel]) [targets addObject:wv];
+        }
+        for (id target in targets) {
+            @try {
+                ((void (*)(id, SEL, NSString *, void (^)(id, NSError *)))objc_msgSend)(target, evalSel, js, ^(id res, NSError *err) {
+                    if (completion) {
+                        @try { completion(res, err); } @catch (NSException *ex) {}
+                    }
+                });
+            } @catch (NSException *e) {}
+        }
+        if (completion && targets.count == 0) {
+            @try { completion(nil, [NSError errorWithDomain:@"AntForestPortPK" code:1 userInfo:@{NSLocalizedDescriptionKey: @"森林 WebView 未找到"}]); } @catch (NSException *ex) {}
+        }
+    });
+}
+
+// v27：PK 榜是首页里懒加载出来的模块——实测只有页面滚动到该区域，H5 才会发
+// com.alipay.antieptask.listTaskopengreen 这一包，插件才拿得到候选。原来完全依赖用户手动下拉，
+// 不下拉就永远没有候选、PK 补收等于没开工。这里在候选池为空时主动滚到底再滚回原位。
+- (void)triggerPkRankLazyLoadOnWebView {
+    if (!self.enableAutoCollect || !self.jsBridge || !isPkRankCollectEnabled()) return;
+    static NSTimeInterval sLastPkLazyLoadAt = 0;
+    NSTimeInterval nowLL = [[NSDate date] timeIntervalSince1970];
+    if (nowLL - sLastPkLazyLoadAt < 180.0) return;
+    sLastPkLazyLoadAt = nowLL;
+    NSString *js = @"(()=>{try{const y=(window.scrollY||window.pageYOffset||0);const d=document.scrollingElement||document.documentElement;const h=Math.max(document.body.scrollHeight,d.scrollHeight);window.scrollTo(0,h);try{window.dispatchEvent(new Event('scroll'));}catch(e){}setTimeout(()=>{try{window.scrollTo(0,y);}catch(e){}},1600);return 'ok:'+h;}catch(e){return 'err:'+(e&&e.message?e.message:String(e));}})()";
+    __weak typeof(self) weakSelf = self;
+    [self executeForestScriptOnWebView:js completion:^(id res, NSError *err) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (err) {
+            [strongSelf pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] PK榜懒加载触发失败 code=%ld", (long)err.code] key:@"pkloaderr" limit:3];
+            return;
+        }
+        [strongSelf pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 候选池为空，已主动触发 PK 榜懒加载（%@）", res ?: @"nil"] key:@"pkload" limit:4];
+    }];
 }
 
 - (void)executeManorScriptOnWebView:(NSString *)js completion:(void (^)(id, NSError *))completion {
@@ -6673,7 +6742,10 @@ static NSTimeInterval sManorFeedCheckLastTime = 0;
 }
 
 - (void)handleManorResponse:(NSDictionary *)dict {
-    noteNonForestPageActivity();   // v24：出现庄园回包即视为正在庄园页，PK 回访让行
+    // v26：同海洋，庄园回包也会从森林桥/后台查询里回来，只有庄园桥独立存在时才认为人在庄园页
+    if (self.manorBridge && self.manorBridge != self.jsBridge) {
+        noteNonForestPageActivity();
+    }
     if (!self.enableAutoManor) return;
     if (![dict isKindOfClass:NSDictionary.class]) return;
     
@@ -8211,7 +8283,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         return;
     }
     [self prunePkCandidates];
-    if (!pkCandidateIds.count) return;
+    if (!pkCandidateIds.count) {
+        // v27：候选池为空 → 主动触发一次首页 PK 榜懒加载，不再干等用户手动下拉
+        [self triggerPkRankLazyLoadOnWebView];
+        return;
+    }
 
     long long nowMs = (long long)(now * 1000.0);
     // v6：与真实好友对齐。保护罩未到期的候选本回合不发请求，直接把下次回访时间推到罩到期之后；
