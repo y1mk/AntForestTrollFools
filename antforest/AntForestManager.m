@@ -1326,7 +1326,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v20）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v21）", __DATE__, __TIME__]];
         }
     }
     
@@ -3320,7 +3320,7 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     BOOL isOpenGreenScene = isLotteryScene || isMonopolyScene || isOceanScene || isAIFishScene;
     PSDJsBridge *bridge = nil;
     if (isManorScene) {
-        bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+        bridge = self.manorBridge;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
@@ -3385,7 +3385,7 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     BOOL isOpenGreenScene = isLotteryScene || isMonopolyScene || isOceanScene || isAIFishScene;
     PSDJsBridge *bridge = nil;
     if (isManorScene) {
-        bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+        bridge = self.manorBridge;
     } else if (isAIFishScene) {
         bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
     } else if (isOceanScene) {
@@ -5658,7 +5658,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     
     [self recordStage:@"蚂蚁庄园：检测到今日未签到，正在自动签到领 180g 饲料..."];
     
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (bridge) {
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -5973,7 +5973,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 - (void)queryManorFarmTasks {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoManor) return;
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -5985,7 +5985,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (void)doManorFarmTaskWithBizKey:(NSString *)bizKey {
     if (!self.enableAutoManor || !bizKey.length) return;
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -5997,7 +5997,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (void)receiveManorFarmTaskAwardWithTaskId:(NSString *)taskId title:(NSString *)title {
     if (!self.enableAutoManor || !taskId.length) return;
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -6265,7 +6265,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (void)enterManorFarm {
     if (!self.enableAutoManor) return;
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (!bridge) return;
     
     NSString *uid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
@@ -6296,17 +6296,24 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     if (now - lastFeedTime < 4.0) return;
     lastFeedTime = now;
     
-    // v19：投喂动作跨进程冷却。原 4 秒防抖只在进程内，挡不住多路入口（定时体检 / 回包判定 /
-    // 任务流程）在同一秒内各自触发；落盘后即使进程重启也不会重复投喂
+    // v21：冷却改为「只认已确认投喂成功」。v19 在发起之前就把 20 分钟冷却写进默认值，
+    // 一旦这次投喂没有真正落地（DOM 脚本报 WKError code=3 即 WebView 已失效、RPC 也未必发出），
+    // 冷却照样生效，表现为「日志显示正在投喂、小鸡却没吃到、之后 20 分钟不再重试」
+    NSString *manorFeedOkKey = @"lastManorFeedOkMs";
     NSString *manorFeedAttemptKey = @"lastManorFeedAttemptMs";
     long long manorFeedNowMs = (long long)(now * 1000.0);
-    long long manorFeedLastMs = (long long)[[NSUserDefaults standardUserDefaults] doubleForKey:manorFeedAttemptKey];
-    if (manorFeedLastMs > 0 && manorFeedNowMs >= manorFeedLastMs && (manorFeedNowMs - manorFeedLastMs) < 1200000LL) {
+    long long manorFeedOkMs = (long long)[[NSUserDefaults standardUserDefaults] doubleForKey:manorFeedOkKey];
+    if (manorFeedOkMs > 0 && manorFeedNowMs >= manorFeedOkMs && (manorFeedNowMs - manorFeedOkMs) < 1200000LL) {
         static NSTimeInterval lastCooldownLogTime = 0;
         if (now - lastCooldownLogTime > 300) {
             lastCooldownLogTime = now;
-            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂冷却中（距上次 %lld 分钟），跳过本次投喂", (manorFeedNowMs - manorFeedLastMs) / 60000LL]];
+            [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂冷却中（距上次成功 %lld 分钟），跳过本次投喂", (manorFeedNowMs - manorFeedOkMs) / 60000LL]];
         }
+        return;
+    }
+    // 60 秒内的重复触发只做静默去重，不再占用 20 分钟冷却额度
+    long long manorFeedLastMs = (long long)[[NSUserDefaults standardUserDefaults] doubleForKey:manorFeedAttemptKey];
+    if (manorFeedLastMs > 0 && manorFeedNowMs >= manorFeedLastMs && (manorFeedNowMs - manorFeedLastMs) < 60000LL) {
         return;
     }
     [[NSUserDefaults standardUserDefaults] setObject:@(manorFeedNowMs) forKey:manorFeedAttemptKey];
@@ -6317,7 +6324,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     
     [self recordStage:@"蚂蚁庄园：正在投喂小鸡（180g 饲料）..."];
     
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (bridge) {
         NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
         NSString *randNum = [AntForestManager getNumberRandom:15];
@@ -6437,7 +6444,7 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
 
 - (void)collectManorChickenManurePot:(NSString *)potNo {
     if (!self.enableAutoManor || !potNo.length) return;
-    PSDJsBridge *bridge = (self.manorBridge && self.manorBridge != self.jsBridge) ? self.manorBridge : nil;
+    PSDJsBridge *bridge = self.manorBridge;
     if (!bridge) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *timeStamp = [NSString stringWithFormat:@"%ld", (long)(now * 1000)];
@@ -6473,13 +6480,21 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
      "}catch(e){}})();"];
 }
 
-- (void)checkAndRunManorAutomations {
+// v21：喂食检测窗口提到文件级，进庄园时可以由外部强制清零，立刻判定饭盆是否需要投喂
+static NSTimeInterval sManorFeedCheckLastTime = 0;
+
+- (void)checkAndRunManorAutomationsForce:(BOOL)force {
     if (!self.enableAutoManor) return;
     
     static NSTimeInterval lastCheckTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - lastCheckTime < 15.0) return;
-    lastCheckTime = now;
+    if (!force) {
+        if (now - lastCheckTime < 15.0) return;
+        lastCheckTime = now;
+    } else {
+        lastCheckTime = now;
+        sManorFeedCheckLastTime = 0;
+    }
     
     self.isManorChickenEating = NO;
     
@@ -6513,6 +6528,10 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
         [self queryManorFarmTasks];
     });
+}
+
+- (void)checkAndRunManorAutomations {
+    [self checkAndRunManorAutomationsForce:NO];
 }
 
 - (void)handleManorResponse:(NSDictionary *)dict {
@@ -6586,13 +6605,16 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             BOOL isEating = (foodInTrough >= foodLimit) || (countdown > 0 && foodInTrough > 0);
             if (hasTroughFields) self.isManorChickenEating = isEating;
             
-            // v11：喂食检测整体半小时一次。原来每个庄园回包都判定一遍，
-            // 投喂请求发出、服务端状态还没更新的那段空窗里会被反复判成「饭盆空闲」而重复投喂
-            static NSTimeInterval lastManorFeedCheckTime = 0;
+            // v21：半小时窗口太长，饭盆空了也要等半小时才有机会补喂（上一版投喂失败后尤其明显）。
+            // 冷却已改成成功确认制，重复投喂风险下降，窗口收到 300 秒；进庄园时还会被强制清零
             NSTimeInterval feedCheckNow = [[NSDate date] timeIntervalSince1970];
-            BOOL manorFeedCheckDue = hasTroughFields && (feedCheckNow - lastManorFeedCheckTime >= 1800.0);
-            if (manorFeedCheckDue) lastManorFeedCheckTime = feedCheckNow;
+            BOOL manorFeedCheckDue = hasTroughFields && (feedCheckNow - sManorFeedCheckLastTime >= 300.0);
+            if (manorFeedCheckDue) sManorFeedCheckLastTime = feedCheckNow;
             
+            // v21：回包确认「小鸡正在进食」就记一次投喂成功，作为 20 分钟冷却的唯一依据，不再看「发起过」
+            if (hasTroughFields && isEating) {
+                [[NSUserDefaults standardUserDefaults] setObject:@((long long)(feedCheckNow * 1000.0)) forKey:@"lastManorFeedOkMs"];
+            }
             if (manorFeedCheckDue && isEating) {
                 NSInteger hours = countdown / 3600;
                 NSInteger minutes = (countdown % 3600) / 60;
