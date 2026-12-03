@@ -98,12 +98,19 @@ static BOOL pkDrainRunning = NO;
 static NSUInteger pkDrainRound = 0;
 
 static const NSUInteger kPkCandidateMaxPool = 100;       // v10：200→100，对齐 PK 榜真实人数，防止无关回包把池子灌爆
-static const NSUInteger kPkDrainMaxPerRound = 12;        // 每轮最多回访人数（v6：6→12）
+static const NSUInteger kPkDrainMaxPerRound = 8;         // v24：12→8，给好友扫描和农场/海洋让出请求配额
 static const NSTimeInterval kPkDrainGap = 1.2;           // 每位回访间隔（秒，v6：1.4→1.2）
-static const NSTimeInterval kPkDrainCooldown = 20.0;     // 两轮之间最小间隔（v6：60→20）
+static const NSTimeInterval kPkDrainCooldown = 30.0;     // v24：20→30，降低 PK 回访的持续占用
 static const NSTimeInterval kPkCandidateTTL = 6 * 3600;  // 候选有效期（秒）
 static const NSTimeInterval kPkCandidateRevisitGap = 5 * 60;   // v9：30 分钟→5 分钟，向真实好友的扫描节奏靠拢
 static const NSTimeInterval kPkShieldGraceAfterEnd = 20.0;     // v6：保护罩到期后再等多少秒才回访
+static const NSTimeInterval kPkNonForestYieldWindow = 45.0;    // v24：收到农场/庄园/海洋回包后，PK 回访让行 45 秒
+static NSTimeInterval sNonForestPageLastActiveTime = 0;        // v24：最近一次收到非森林页（农场/庄园/海洋）回包的时间
+
+// v24：农场/庄园/海洋的回包处理入口调用一次，作为“用户正在这些页面”的依据
+static void noteNonForestPageActivity(void) {
+    sNonForestPageLastActiveTime = [[NSDate date] timeIntervalSince1970];
+}
 static const BOOL kPkCollectWhileOnRankPage = YES;       // YES=停留在 PK 榜页面也回访；若出现页面异常改为 NO
 
 static NSSet<NSString *> *pkRankContainerKeys(void) {
@@ -1329,7 +1336,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v23）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v24）", __DATE__, __TIME__]];
         }
     }
     
@@ -3077,7 +3084,10 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
 }
 
 -(BOOL)isFarmPageActive {
-    if (!self.farmBridge) return NO;
+    // v24：不再硬性要求 farmBridge 非空。农场与森林常共用同一个 H5 桥，而森林回包会把 farmBridge 清空，
+    // 结果页面上明明在农场、却因为 farmBridge==nil 直接判否（日志里“bridge=无”就是这么来的）。
+    // 桥的可用性改由 farmBridge/jsBridge 任一存在兜底，是否真在农场页仍由 PortEntry 的 URL/农场数据把关。
+    if (!(self.farmBridge || self.jsBridge)) return NO;
     // v20：农场与森林可能共用同一个 H5 桥（farmBridge == jsBridge）。原来这里直接把共用桥判成
     // 「不在农场页」，导致农场任务在共用桥上永远发不出 RPC，表现为「一直在扫描但完不成」。
     // 现在改由「前台标记 + 120 秒活动窗口」决定，页面是否真在农场由 PortEntry 的 URL 判定把关。
@@ -3102,7 +3112,7 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
 -(void)queryFarmTaskListWithForce:(BOOL)force {
     if (!isWithinTaskActiveHours()) return;
     if (!self.enableAutoFarmTasks) return;
-    PSDJsBridge *bridge = self.farmBridge;
+    PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;   // v24：共用桥兜底，不再因 farmBridge 被清空而整条放弃
     if (!bridge) return;
     if (![self isFarmPageActive]) {   // v8：不在农场页就不发农场 RPC
         [self logFarmSkipIfNeeded:@"不在芭芭农场页面"];
@@ -3736,7 +3746,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 bridge = self.aiFishBridge ?: self.oceanBridge ?: self.rewardTaskBridge ?: self.jsBridge;
             } else if (isFarmScene) {
                 // v8：农场任务只在实际处于农场页时执行，不再回落到森林桥“假执行”
-                bridge = [self isFarmPageActive] ? self.farmBridge : nil;
+                bridge = [self isFarmPageActive] ? (self.farmBridge ?: self.jsBridge) : nil;
             } else if (isMonopolyScene) {
                 bridge = self.monopolyBridge;
             } else if (isLotteryScene) {
@@ -4926,7 +4936,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             
             // 仅拦截未完成的高风险任务与不可通过RPC自动完成的任务（已完成待领奖的任务绝不拦截，允许自动领奖）
             if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
-                if (!self.enableAutoFarmTasks || !self.farmBridge || ![self isFarmPageActive]) continue;
+                if (!self.enableAutoFarmTasks || !(self.farmBridge || self.jsBridge) || ![self isFarmPageActive]) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeFarmTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
@@ -5108,6 +5118,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 }
 
 -(void)handleOceanTaskListResponse:(id)args {
+    noteNonForestPageActivity();   // v24：出现海洋回包即视为正在海洋页，PK 回访让行
     if (![args isKindOfClass:NSDictionary.class]) return;
     @try {
         initDailyTaskCache();
@@ -5611,7 +5622,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
     lastChickenCollectTime = now;
     
     [self recordStage:@"芭芭农场：正在领取庄园小鸡生产的肥料..."];
-    PSDJsBridge *bridge = (self.farmBridge && self.farmBridge != self.jsBridge) ? self.farmBridge : nil;
+    PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;   // v24：共用桥兜底
     if (bridge) {
         NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)(now * 1000)];
         NSString *randNum = [AntForestManager getNumberRandom:15];
@@ -6615,6 +6626,7 @@ static NSTimeInterval sManorFeedCheckLastTime = 0;
 }
 
 - (void)handleManorResponse:(NSDictionary *)dict {
+    noteNonForestPageActivity();   // v24：出现庄园回包即视为正在庄园页，PK 回访让行
     if (!self.enableAutoManor) return;
     if (![dict isKindOfClass:NSDictionary.class]) return;
     
@@ -6876,6 +6888,7 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
         return;
     }
     @try {
+        noteNonForestPageActivity();   // v24：确认是农场回包且已在农场页，PK 回访让行
         initDailyTaskCache();
         NSDictionary *data = dict;
         if (data[@"resData"] && [data[@"resData"] isKindOfClass:NSDictionary.class]) {
@@ -8087,6 +8100,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 // 轻量入口：节流后延时进入实际回访；可由首页回包、后台脉冲、扫描结束多处调用
 -(void)schedulePkCandidateDrain {
     if (!self.enableAutoCollect || !isPkRankCollectEnabled()) return;
+    // v24：用户正在农场/庄园/海洋页时，PK 回访让行，避免抢占这些页面的 RPC 与回包
+    if (sNonForestPageLastActiveTime > 0 && ([[NSDate date] timeIntervalSince1970] - sNonForestPageLastActiveTime) < kPkNonForestYieldWindow) {
+        [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage" limit:4];
+        return;
+    }
     if (!self.jsBridge || pkDrainRunning || self.isScanRunning) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - pkLastDrainTime < kPkDrainCooldown) return;
@@ -8097,6 +8115,11 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 
 -(void)drainPkCandidates {
     if (!self.enableAutoCollect || !isPkRankCollectEnabled() || !self.jsBridge) return;
+    // v24：农场/庄园/海洋页活跃期间，不让 PK 回访抢占
+    if (sNonForestPageLastActiveTime > 0 && ([[NSDate date] timeIntervalSince1970] - sNonForestPageLastActiveTime) < kPkNonForestYieldWindow) {
+        [self pkDiagRecord:@"[PK诊断] 用户正在农场/庄园/海洋页，PK 回访本次让行" key:@"yieldpage2" limit:4];
+        return;
+    }
     if (pkDrainRunning || self.isScanRunning) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - pkLastDrainTime < kPkDrainCooldown) return;
