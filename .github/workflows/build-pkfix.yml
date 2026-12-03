@@ -1,4 +1,4 @@
-name: AntForestPort-pkfix-v21
+name: AntForestPort-pkfix-v22
 
 on:
   workflow_dispatch:
@@ -89,8 +89,8 @@ jobs:
             echo "::warning::未在二进制中匹配到中文指纹（编码问题，不影响产物可用性）"
           fi
           lipo -info "$DYLIB"
-          cp "$DYLIB" build/AntForestPort-pkfix-v21.dylib
-          shasum -a 256 build/AntForestPort-pkfix-v21.dylib
+          cp "$DYLIB" build/AntForestPort-pkfix-v22.dylib
+          shasum -a 256 build/AntForestPort-pkfix-v22.dylib
 
       - name: 上传编译日志
         if: always()
@@ -105,6 +105,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v4
         with:
-          name: AntForestPort-pkfix-v21
-          path: build/AntForestPort-pkfix-v21.dylib
+          name: AntForestPort-pkfix-v22
+          path: build/AntForestPort-pkfix-v22.dylib
           if-no-files-found: error
