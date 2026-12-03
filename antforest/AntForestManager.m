@@ -1329,7 +1329,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v22）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v23）", __DATE__, __TIME__]];
         }
     }
     
@@ -2409,6 +2409,7 @@ static BOOL isSafeOceanTask(NSString *taskType, NSString *title) {
     if ([lowerType containsString:@"yxzy"] || [lowerTitle containsString:@"源星战域"]) {
         return NO;
     }
+    // v23：此三类不再一刀切拉黑；标题或描述带明确停留秒数的由 isTimedOceanGameTask 另行放行，其余仍跳过
     if ([lowerType containsString:@"hydrw"] || [lowerTitle containsString:@"玩一玩得拼图"] || [lowerTitle containsString:@"专区游戏"]) {
         return NO;
     }
@@ -4299,6 +4300,28 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
     return 0;
 }
 
+// v23：神奇海洋“玩一玩/专区游戏/好游（hydrw）”类任务不再无条件拉黑。
+// 只要任务文案或结构化字段里给出明确停留秒数（例如“玩30秒得拼图”），就按计时浏览型放进执行队列试一次；
+// 服务端若回 400000040 / “不支持rpc调用”，会自动写入当日失败表并在日志提示“需手动交互完成”，不会反复重试。
+static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictionary *baseInfo, NSDictionary *bizInfo) {
+    if (!taskType.length) return NO;
+    NSString *lowerType = taskType.lowercaseString;
+    NSString *lowerTitle = title ? title.lowercaseString : @"";
+    BOOL looksLikeGame = [lowerType containsString:@"hydrw"] ||
+                         [lowerTitle containsString:@"玩一玩"] ||
+                         [lowerTitle containsString:@"专区游戏"] ||
+                         [lowerTitle containsString:@"小游戏"];
+    if (!looksLikeGame) return NO;
+    // 必须在游戏内实际操作才算完成的（闯关/击败/打怪/升级建筑/安装下载/充值）即便写了秒数也不尝试
+    if ([lowerTitle containsString:@"闯关"] || [lowerTitle containsString:@"击败"] ||
+        [lowerTitle containsString:@"打怪"] || [lowerTitle containsString:@"升级"] ||
+        [lowerTitle containsString:@"通过1关"] || [lowerTitle containsString:@"安装"] ||
+        [lowerTitle containsString:@"下载"] || [lowerTitle containsString:@"充值"]) {
+        return NO;
+    }
+    return extractTaskBrowseSeconds(baseInfo, bizInfo, title) > 0;
+}
+
 -(void)handleVitalityTaskListResponse:(id)args {
     if ((!self.enableAutoRewardTasks && !self.enableAutoOceanTasks && !self.enableAutoAIFish && !self.enableAutoFarmTasks && !self.enableAutoPatrolNew) || ![args isKindOfClass:NSDictionary.class]) return;
     if ([AntForestManager isManorResponse:args]) return;
@@ -5097,6 +5120,39 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
         
         NSLog(@"\n🌊 [神奇海洋·任务探测] ══════════════ 共发现 %lu 个海洋任务 ══════════════", (unsigned long)oceanList.count);
         [self recordStage:[NSString stringWithFormat:@"神奇海洋：探测到 %lu 个任务，正在解析列表...", (unsigned long)oceanList.count]];
+        // v23：逐条任务写入常规日志（仅在任务清单变化时输出一次，避免每轮刷屏），便于确认哪些任务被跳过、为什么跳过
+        {
+            NSMutableString *oceanTaskDigest = [NSMutableString string];
+            NSMutableArray<NSString *> *oceanTodoLines = [NSMutableArray array];
+            for (NSUInteger di = 0; di < oceanList.count; di++) {
+                id ditem = oceanList[di];
+                if (![ditem isKindOfClass:NSDictionary.class]) continue;
+                NSString *dtType = [ditem[@"taskType"] isKindOfClass:NSString.class] ? ditem[@"taskType"] : @"";
+                NSString *dtStatus = [ditem[@"taskStatus"] isKindOfClass:NSString.class] ? ditem[@"taskStatus"] : @"";
+                [oceanTaskDigest appendFormat:@"%@|%@;", dtType, dtStatus];
+                if (!([dtStatus isEqualToString:@"TODO"] || [dtStatus isEqualToString:@"CAN_RECEIVE"] || [dtStatus isEqualToString:@"FINISHED"])) continue;
+                NSDictionary *dtBiz = nil;
+                id dtr = ditem[@"bizInfo"];
+                if ([dtr isKindOfClass:NSDictionary.class]) {
+                    dtBiz = dtr;
+                } else if ([dtr isKindOfClass:NSString.class]) {
+                    dtBiz = [NSJSONSerialization JSONObjectWithData:[(NSString *)dtr dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                }
+                NSString *dtTitle = dtBiz[@"taskTitle"] ?: dtBiz[@"title"] ?: dtType;
+                [oceanTodoLines addObject:[NSString stringWithFormat:@"%@（%@ · %@）", dtTitle, dtType, dtStatus]];
+            }
+            static NSString *sLastOceanTaskDigest = nil;
+            if (![oceanTaskDigest isEqualToString:(sLastOceanTaskDigest ?: @"")]) {
+                sLastOceanTaskDigest = [oceanTaskDigest copy];
+                NSUInteger showCount = MIN(oceanTodoLines.count, (NSUInteger)8);
+                for (NSUInteger si = 0; si < showCount; si++) {
+                    [self recordStage:[NSString stringWithFormat:@"神奇海洋任务清单 %lu/%lu：%@", (unsigned long)(si + 1), (unsigned long)oceanTodoLines.count, oceanTodoLines[si]]];
+                }
+                if (oceanTodoLines.count > showCount) {
+                    [self recordStage:[NSString stringWithFormat:@"神奇海洋任务清单：另有 %lu 项待办未逐条列出", (unsigned long)(oceanTodoLines.count - showCount)]];
+                }
+            }
+        }
         
         NSMutableArray<NSDictionary *> *tasksToQueue = [NSMutableArray array];
         
@@ -5204,8 +5260,12 @@ static NSInteger extractTaskBrowseSeconds(NSDictionary *baseInfo, NSDictionary *
             }
             
             if ([taskStatus isEqualToString:@"TODO"]) {
-                if (isSafeOceanTask(taskType, taskTitle)) {
+                // v23：好游/玩一玩类任务不再无条件拉黑，带明确停留秒数的按计时浏览试一次，失败会自动拉黑
+                BOOL oceanTaskSafe = isSafeOceanTask(taskType, taskTitle);
+                BOOL oceanTimedGame = !oceanTaskSafe && isTimedOceanGameTask(taskType, taskTitle, t, bizInfo);
+                if (oceanTaskSafe || oceanTimedGame) {
                     NSInteger browseSec = extractTaskBrowseSeconds(t, bizInfo, taskTitle);
+                    if (oceanTimedGame && browseSec <= 0) browseSec = 30;
                     if (browseSec > 0) {
                         NSString *jumpUrl = bizInfo[@"targetUrl"] ?: bizInfo[@"jumpUrl"] ?: @"";
                         [tasksToQueue addObject:@{
