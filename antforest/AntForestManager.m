@@ -314,11 +314,20 @@ dispatch_queue_t globalSerialQueueTest;
 - (NSString *)friendDisplayNameForUser:(NSString *)uid {
     if (!uid.length) return @"好友";
     if ([uid isEqualToString:self.myUserId]) return @"自己";
-    NSDictionary *contact = [self.friendsName[uid] isKindOfClass:NSDictionary.class] ? self.friendsName[uid] : nil;
-    NSString *name = [contact[@"displayName"] isKindOfClass:NSString.class] ? contact[@"displayName"] : nil;
-    if (!name.length) name = [contact[@"name"] isKindOfClass:NSString.class] ? contact[@"name"] : nil;
-    if (!name.length) name = [AntForestManager extractNameFromDictionary:contact];
-    return name.length ? name : @"好友";
+    // v28：friendsName 缓存里有两种形态——NSDictionary（排行榜写入）和 NSString（气泡回包直接写进 8935 行）。
+    // 原来只认字典形态，遇到字符串形态就一路落到「好友」，于是日志里全是「好友“好友”的能量球」。
+    id raw = self.friendsName[uid];
+    NSString *name = nil;
+    if ([raw isKindOfClass:NSString.class]) {
+        name = [(NSString *)raw length] ? (NSString *)raw : nil;
+    } else if ([raw isKindOfClass:NSDictionary.class]) {
+        name = [AntForestManager extractNameFromDictionary:(NSDictionary *)raw];
+    }
+    if (!name.length) {
+        // 名字没缓存时至少给出尾号，否则几条日志混在一起完全分不清是谁
+        name = [NSString stringWithFormat:@"尾号%@", [uid substringFromIndex:MAX(0, (NSInteger)uid.length - 4)]];
+    }
+    return name;
 }
 
 static NSString *waterTodayKey(void) {
@@ -1341,7 +1350,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v27）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v28）", __DATE__, __TIME__]];
         }
     }
     
@@ -8156,7 +8165,15 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         return;
     }
     @try {
-        [self pkDiagRecord:[self pkDescribeStructInPayload:[payload isKindOfClass:NSDictionary.class] ? payload : @{}] key:@"pkstruct" limit:12];
+        // v28：普查只对「真有榜单体量」的回包打，并且 60 秒一次。
+        // 原来每个疑似包都打，H5 的各种初始化参数（safeArea/detail/dataPrefetch…）也被数一遍，把日志刷没了。
+        NSUInteger pkBigArrayCount = 0;
+        if ([payload isKindOfClass:NSDictionary.class]) {
+            for (NSString *pkK in payload) {
+                id pkV = payload[pkK];
+                if ([pkV isKindOfClass:NSArray.class] && [(NSArray *)pkV count] >= 20) pkBigArrayCount++;
+            }
+        }
         if (![payload isKindOfClass:NSDictionary.class]) {
             [self pkDiagRecord:@"[PK诊断] 回包不是字典，跳过 PK 采集" key:@"notdict" limit:2];
             return;
@@ -8178,7 +8195,14 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 }
             }
         }
+        static NSTimeInterval sLastPkStructLogAt = 0;
+        NSTimeInterval nowStruct = [[NSDate date] timeIntervalSince1970];
+        if ((items.count > 0 || pkBigArrayCount > 0) && nowStruct - sLastPkStructLogAt >= 60.0) {
+            sLastPkStructLogAt = nowStruct;
+            [self pkDiagRecord:[self pkDescribeStructInPayload:payload] key:@"pkstruct" limit:12];
+        }
         if (!items.count) {
+            if (pkBigArrayCount == 0) return;
             NSString *pkPayloadKeys = ([payload isKindOfClass:NSDictionary.class] ? [[[payload allKeys] sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"(非字典)");
             if (pkPayloadKeys.length > 160) pkPayloadKeys = [[pkPayloadKeys substringToIndex:160] stringByAppendingString:@"…"];
             [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 疑似 PK 回包但解析出 0 条候选（payload 键=%@），容器键不在白名单或元素里没有 userId", pkPayloadKeys] key:@"zeroitems" limit:3];
@@ -8593,8 +8617,13 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
 
             // PK 补丁：候选采集与判定解耦——只要像 PK 榜就先收人，避免以后判定再变又把 userId 丢光
             BOOL pkLooksPk = pkPayloadLooksLikePk(resData, dict, opType);
+            // v28：好友首页回包（queryFriendHomePage）同样带 friendRanking/myself/energyChallenge*，
+            // 会被当成 PK 榜，每包刷一条「榜单回包」+「解析到 100 条但未提取到新 userId」。
+            // 它不是榜单，里面的人本来也已经在池内，直接排除。
+            BOOL pkOpIsFriendHome = [[opType lowercaseString] containsString:@"queryfriendhomepage"];
+            if (pkOpIsFriendHome) pkLooksPk = NO;
             // PK 补丁 v3：对「疑似榜单回包」打印面板可见诊断（真实 opType / 顶层键 / 解析条目数）
-            BOOL pkDiagRankish = (resData[@"friendRanking"] != nil || dict[@"friendRanking"] != nil ||
+            BOOL pkDiagRankish = !pkOpIsFriendHome && (resData[@"friendRanking"] != nil || dict[@"friendRanking"] != nil ||
                                   resData[@"totalDatas"] != nil || dict[@"totalDatas"] != nil ||
                                   resData[@"pkDatas"] != nil || dict[@"pkDatas"] != nil ||
                                   resData[@"pkRanking"] != nil || dict[@"pkRanking"] != nil ||
@@ -8711,7 +8740,14 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
             }
             
             // 自动识别本人ID
-            NSString *curUid = resData[@"userBaseInfo"][@"userId"] ?: dict[@"userBaseInfo"][@"userId"] ?: resData[@"userEnergy"][@"userId"] ?: dict[@"userEnergy"][@"userId"] ?: resData[@"loginUserBaseInfo"][@"userId"] ?: dict[@"loginUserBaseInfo"][@"userId"] ?: resData[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"][@"userId"] ?: dict[@"combineHandlerVOMap"][@"userInfo"][@"userBaseInfo"][@"userId"];
+            // v28：本人 uid 只认「登录身份」。
+            // 原来这里把 userBaseInfo / userEnergy / combineHandlerVOMap 的 userId 也算本人，
+            // 而这些字段在好友首页回包里指向的是「被访问的那个好友」。冷启动第一包若是好友页，
+            // 本人 uid 就被写成好友 uid 并落盘，之后「自己/好友」判定整片反过来。
+            NSString *curUid = resData[@"loginUserBaseInfo"][@"userId"] ?: dict[@"loginUserBaseInfo"][@"userId"];
+            if (!curUid.length && ![[opType lowercaseString] containsString:@"queryfriendhomepage"]) {
+                curUid = resData[@"userBaseInfo"][@"userId"] ?: dict[@"userBaseInfo"][@"userId"];
+            }
             if (curUid.length) {
                 if (!self.myUserId.length) {
                     self.myUserId = curUid;
@@ -8891,8 +8927,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                 NSString *loginUid = dict[@"loginUserBaseInfo"][@"userId"] ?: resData[@"loginUserBaseInfo"][@"userId"];
                 if (loginUid.length) {
                     if (!self.myUserId.length || ![self.myUserId isEqualToString:loginUid]) {
+                        NSString *oldMine = self.myUserId;
                         self.myUserId = loginUid;
-                        [self recordStage:@"本人账户已识别"];
+                        [self recordStage:(oldMine.length ? [NSString stringWithFormat:@"本人账户已修正（%@ → %@）", oldMine, loginUid] : @"本人账户已识别")];
                         [[NSUserDefaults standardUserDefaults] setObject:loginUid forKey:@"lastKnownUserId"];
                         // v15：同样立即落盘，否则进程被回收后下次冷启动要重新识别一遍，头十秒又没有本人 UID
                         [[NSUserDefaults standardUserDefaults] synchronize];
@@ -9158,7 +9195,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     if([[bubble objectForKey:@"collectStatus"] isEqualToString:@"AVAILABLE"] && bUserId.length && bid.length){
                         [bidArr addObject:bid];
                         NSString *friendName = [self friendDisplayNameForUser:bUserId];
-                        NSString *targetDesc = [bUserId isEqualToString:self.myUserId] ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
+                        // v28：统一用本次回包解析出来的 myUid（self.myUserId 可能还没识别或被污染），
+                        // 再叠加本包自身的 mine 判定，避免把自己的能量球报成好友的。
+                        NSString *targetDesc = (mine || (myUid.length && [bUserId isEqualToString:myUid])) ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
                         [self recordStage:[NSString stringWithFormat:@"收取%@的能量球（%@g）", targetDesc, remainEnergy]];
                         dispatch_async(globalSerialQueueCollect, ^{
                             [[AntForestManager sharedInstance] collectBubbles:bUserId bubblesId:bid];
@@ -9185,7 +9224,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                     //可帮助直接帮助
                     if([[bubble objectForKey:@"canHelpCollect"] isEqualToNumber:@1]){
                         NSString *friendName = [self friendDisplayNameForUser:bUserId];
-                        NSString *targetDesc = [bUserId isEqualToString:self.myUserId] ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
+                        // v28：统一用本次回包解析出来的 myUid（self.myUserId 可能还没识别或被污染），
+                        // 再叠加本包自身的 mine 判定，避免把自己的能量球报成好友的。
+                        NSString *targetDesc = (mine || (myUid.length && [bUserId isEqualToString:myUid])) ? @"自己" : [NSString stringWithFormat:@"好友“%@”", friendName];
                         [self recordStage:[NSString stringWithFormat:@"帮助%@收取能量球（%@g）", targetDesc, remainEnergy]];
                     }
                 }
