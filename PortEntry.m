@@ -1800,7 +1800,12 @@ static void installEarnEnergyCollector(id controller) {
     UIButton *patrolNew = [self settingsButtonWithTitle:@"新版保护地（大富翁）" detail:@"手动进入保护地后自动完成更多巡护步数任务" icon:@"dice.fill" action:nil];
     UISwitch *patrolNewSwitch = [[UISwitch alloc] init]; patrolNewSwitch.on = AntForestManager.sharedInstance.enableAutoPatrolNew; patrolNewSwitch.translatesAutoresizingMaskIntoConstraints = NO; [patrolNewSwitch addTarget:self action:@selector(toggleAutoPatrolNew:) forControlEvents:UIControlEventValueChanged]; [patrolNew addSubview:patrolNewSwitch];
     
-    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew];
+    UIButton *diagCapture = [self settingsButtonWithTitle:@"诊断抓包（轻量摘要）" detail:@"默认关；只记回包标签与计数，不存完整报文，几乎零开销" icon:@"waveform.path.ecg" action:nil];
+    UISwitch *diagCaptureSwitch = [[UISwitch alloc] init]; diagCaptureSwitch.on = AntForestManager.sharedInstance.enableDiagCapture; diagCaptureSwitch.translatesAutoresizingMaskIntoConstraints = NO; [diagCaptureSwitch addTarget:self action:@selector(toggleDiagCapture:) forControlEvents:UIControlEventValueChanged]; [diagCapture addSubview:diagCaptureSwitch];
+    
+    UIButton *diagExport = [self settingsButtonWithTitle:@"导出诊断日志" detail:@"把最近 400 条回包摘要写成 txt 并弹出分享" icon:@"square.and.arrow.up" action:@selector(exportDiagLog)];
+    
+    [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:patrolNew]; [contentView addSubview:diagCapture]; [contentView addSubview:diagExport];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -1821,7 +1826,9 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasks.topAnchor constraintEqualToAnchor:dodoTasks.bottomAnchor constant:12], [farmTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [farmTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [farmTasks.heightAnchor constraintEqualToConstant:70],
         [manorTasks.topAnchor constraintEqualToAnchor:farmTasks.bottomAnchor constant:12], [manorTasks.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [manorTasks.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [manorTasks.heightAnchor constraintEqualToConstant:70],
         [patrolNew.topAnchor constraintEqualToAnchor:manorTasks.bottomAnchor constant:12], [patrolNew.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [patrolNew.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [patrolNew.heightAnchor constraintEqualToConstant:70],
-        [patrolNew.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
+        [diagCapture.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [diagCapture.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagCapture.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagCapture.heightAnchor constraintEqualToConstant:70],
+        [diagExport.topAnchor constraintEqualToAnchor:diagCapture.bottomAnchor constant:12], [diagExport.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagExport.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagExport.heightAnchor constraintEqualToConstant:70],
+        [diagExport.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
         [earnSwitch.trailingAnchor constraintEqualToAnchor:earn.trailingAnchor constant:-18], [earnSwitch.centerYAnchor constraintEqualToAnchor:earn.centerYAnchor],
@@ -1833,6 +1840,7 @@ static void installEarnEnergyCollector(id controller) {
         [farmTasksSwitch.trailingAnchor constraintEqualToAnchor:farmTasks.trailingAnchor constant:-18], [farmTasksSwitch.centerYAnchor constraintEqualToAnchor:farmTasks.centerYAnchor],
         [manorTasksSwitch.trailingAnchor constraintEqualToAnchor:manorTasks.trailingAnchor constant:-18], [manorTasksSwitch.centerYAnchor constraintEqualToAnchor:manorTasks.centerYAnchor],
         [patrolNewSwitch.trailingAnchor constraintEqualToAnchor:patrolNew.trailingAnchor constant:-18], [patrolNewSwitch.centerYAnchor constraintEqualToAnchor:patrolNew.centerYAnchor],
+        [diagCaptureSwitch.trailingAnchor constraintEqualToAnchor:diagCapture.trailingAnchor constant:-18], [diagCaptureSwitch.centerYAnchor constraintEqualToAnchor:diagCapture.centerYAnchor],
     ]];
 }
 
@@ -1909,6 +1917,27 @@ static void installEarnEnergyCollector(id controller) {
 - (void)toggleAutoDodoTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoDodoTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoDodoTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"神奇物种 · 自动任务已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoFarmTasks:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoFarmTasks = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoFarmTasks"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"芭芭农场 · 做任务集肥料已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)toggleAutoManor:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoManor = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoManor"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"蚂蚁庄园 · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
+- (void)toggleDiagCapture:(UISwitch *)sender {
+    AntForestManager.sharedInstance.enableDiagCapture = sender.on;
+    [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"诊断抓包 · 已%@（轻量摘要，上限 400 条）", sender.on ? @"开启" : @"关闭"]];
+}
+
+- (void)exportDiagLog {
+    NSString *path = [AntForestManager.sharedInstance exportDiagLog];
+    if (!path.length) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"暂无诊断数据" message:@"先打开“诊断抓包（轻量摘要）”跑一段时间，再导出。" preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    if (share.popoverPresentationController) {
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:share animated:YES completion:nil];
+}
+
 - (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoPatrolNew = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPatrolNew"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
 - (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
 
@@ -2095,7 +2124,7 @@ static void installEarnEnergyCollector(id controller) {
 #elif ENABLE_PROBE_LOGS
     versionLabel.text = @"当前版本：v3.2.9 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.2.9 · PK补收 v30";
+    versionLabel.text = @"当前版本：v3.2.9 · PK补收 v32";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
@@ -3380,7 +3409,7 @@ static id portTransformResponseData(id self, SEL _cmd, id value) {
             }
         }
         if (isManor && manager.enableAutoManor) {
-            // ManorProbe-RPC-REQ: 庄园自动化由 handleManorResponse 与静默 RPC 驱动
+            // v31：庄园自动化只由 handleManorResponse 驱动（进庄园页先拉一次主页状态再决定投喂）
             BOOL isFirstBind = (manager.manorBridge != self);
             if (isFirstBind) {
                 manager.manorBridge = self;
