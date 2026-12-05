@@ -2124,7 +2124,7 @@ static void installEarnEnergyCollector(id controller) {
 #elif ENABLE_PROBE_LOGS
     versionLabel.text = @"当前版本：v3.2.9 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.2.9 · PK补收 v32";
+    versionLabel.text = @"当前版本：v3.2.9 · PK补收 v33";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
