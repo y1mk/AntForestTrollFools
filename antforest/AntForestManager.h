@@ -78,6 +78,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (assign, nonatomic) BOOL enableAutoAIFish; // AI摸鱼自动任务与摸鱼次数
 @property (assign, nonatomic) BOOL enableAutoDodoTasks; // 神奇物种自动做任务与领抽卡道具
 @property (assign, nonatomic) BOOL enableAutoFarmTasks; // 芭芭农场做任务集肥料与小鸡肥料自动领取
+@property (assign, nonatomic) BOOL enableDiagCapture; // v32：轻量诊断抓包（默认关，仅记回包摘要与计数）
 @property (assign, nonatomic) BOOL enableAutoManor; // 蚂蚁庄园全自动日常（签到、小课堂答题、领饲料、喂小鸡与收肥料）
 @property (nonatomic, weak) id manorBridge; // 蚂蚁庄园 H5 Bridge
 @property (nonatomic, copy) NSString *manorH5Url; // 蚂蚁庄园当前 URL
@@ -173,6 +174,7 @@ NS_ASSUME_NONNULL_BEGIN
 -(NSString*)getUserName:(NSString*)uid;
 -(void)addLog:(NSString *)logMessage;
 -(void)recordStage:(NSString *)stage;
+-(NSString *)exportDiagLog; // v32：导出轻量诊断日志，返回文件路径（无数据返回 nil）
 -(void)recordProbeLog:(NSString *)log;
 -(void)clearProbeLogs;
 @property (nonatomic, readonly) NSArray<NSString *> *probeRecords;
