@@ -1463,7 +1463,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v32）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v33）", __DATE__, __TIME__]];
         }
     }
     
@@ -2299,6 +2299,77 @@ static NSString *gCurrentExecutingTaskAwardName = nil;
 static BOOL gCurrentExecutingTaskIsMultiStage = NO;
 static NSMutableDictionary<NSString *, NSNumber *> *gFarmTaskRetryCounts = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gVitalityTaskRetryCounts = nil;
+// ===================== v33 · 任务调度代际（P1） =====================
+// 用户开着后台保活、需要锁屏或切 App 时继续做任务，所以这里不做“进入后台暂停派发”。
+// 代际只作废两类陈旧状态：跨天/换账号/回执超时之前发出的回包，以及同一时刻之前排好的定时块。
+static NSUInteger sAfpTaskEpoch = 0;
+static NSTimeInterval sAfpEpochResetAt = 0;
+static NSTimeInterval gCurrentTaskDispatchAt = 0;
+static const NSTimeInterval kAfpEpochStaleSlack = 2.0;
+
+static void afpTaskEpochReset(NSString *reason) {
+    sAfpTaskEpoch += 1;
+    sAfpEpochResetAt = [[NSDate date] timeIntervalSince1970];
+    NSLog(@"[AntForestPort][Scheduler] 调度代际重置 → %lu（原因：%@）", (unsigned long)sAfpTaskEpoch, reason ?: @"-");
+}
+
+static NSUInteger afpTaskEpochNow(void) {
+    return sAfpTaskEpoch;
+}
+
+static BOOL afpTaskEpochIsCurrent(NSUInteger epoch) {
+    return epoch == sAfpTaskEpoch;
+}
+
+// 只有“代际重置之前派发、之后才回来”的执行类回包才算陈旧，避免误伤正常回包。
+static BOOL afpCurrentDispatchIsStale(void) {
+    if (gCurrentTaskDispatchAt <= 0 || sAfpEpochResetAt <= 0) return NO;
+    return (gCurrentTaskDispatchAt + kAfpEpochStaleSlack) < sAfpEpochResetAt;
+}
+
+// ===================== v33 · 签到回执校验（P2） =====================
+// 签到改成“收到服务端回执才算完成”，同日最多发起 20 轮；有成功回执后忽略旧的“未签到”状态回包。
+static const NSInteger kAfpSignMaxRounds = 20;
+static NSString *sAfpSignConfirmedDate = nil;
+
+static NSInteger afpSignRoundCountForToday(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *day = [d stringForKey:@"afp_sign_round_date"];
+    if (![day isEqualToString:getCurrentDateString()]) return 0;
+    return [d integerForKey:@"afp_sign_round_count"];
+}
+
+static void afpSignRoundIncrement(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSString *today = getCurrentDateString();
+    NSString *day = [d stringForKey:@"afp_sign_round_date"];
+    NSInteger count = [day isEqualToString:today] ? [d integerForKey:@"afp_sign_round_count"] : 0;
+    count += 1;
+    [d setObject:today forKey:@"afp_sign_round_date"];
+    [d setInteger:count forKey:@"afp_sign_round_count"];
+}
+
+static void afpSignRoundReset(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:getCurrentDateString() forKey:@"afp_sign_round_date"];
+    [d setInteger:0 forKey:@"afp_sign_round_count"];
+}
+
+static BOOL afpSignRoundHasBudget(void) {
+    return afpSignRoundCountForToday() < kAfpSignMaxRounds;
+}
+
+static BOOL afpSignConfirmedToday(void) {
+    if (sAfpSignConfirmedDate.length && [sAfpSignConfirmedDate isEqualToString:getCurrentDateString()]) return YES;
+    // 进程重启后静态变量会丢，回落到持久化标记，避免旧的“未签到”回包把今天的状态清掉
+    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:@"afp_sign_confirmed_date"];
+    return (saved.length && [saved isEqualToString:getCurrentDateString()]);
+}
+
+static void afpSignMarkConfirmed(void) {
+    sAfpSignConfirmedDate = [getCurrentDateString() copy];
+    [[NSUserDefaults standardUserDefaults] setObject:sAfpSignConfirmedDate forKey:@"afp_sign_confirmed_date"];
+}
 
 static void initDailyTaskCache(void) {
     NSString *today = getCurrentDateString();
@@ -2344,6 +2415,9 @@ static void initDailyTaskCache(void) {
             [defaults setObject:@[] forKey:@"vitality_daily_failed"];
             [defaults synchronize];
             NSLog(@"[AntForestPort] 日期已跨天（%@），彻底清空任务完成缓存与待执行队列", today);
+            afpTaskEpochReset(@"跨天");
+            afpSignRoundReset();
+            sAfpSignConfirmedDate = nil;
         }
         if (isCrossDay) {
             // 跨天彻底释放昨日残留的抽屉子桥接，确保零点后100%使用森林首页主桥接进行签到
@@ -3379,6 +3453,16 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     PSDJsBridge *bridge = self.rewardTaskBridge ?: self.jsBridge ?: self.oceanBridge ?: self.aiFishBridge ?: self.farmBridge ?: self.monopolyBridge ?: self.lotteryBridge;
     if (!forestHomeBridge && !bridge) return;
     
+    // v33（P2）：签到轮次预算 —— 只有真的发出请求才计数，避免空转把 20 轮预算耗光
+    NSInteger afpSignRoundNow = afpSignRoundCountForToday();
+    if (afpSignRoundNow >= kAfpSignMaxRounds) {
+        [self recordStage:[NSString stringWithFormat:@"签到 · 今日已发起 %ld 轮签到仍无服务端回执，停止重试（等次日或手动签到）", (long)afpSignRoundNow]];
+        return;
+    }
+    afpSignRoundIncrement();
+    gCurrentTaskDispatchAt = [[NSDate date] timeIntervalSince1970];
+    NSLog(@"[AntForestPort][Sign] 第 %ld 轮签到请求已发出，等待服务端回执（上限 %ld 轮）", (long)(afpSignRoundNow + 1), (long)kAfpSignMaxRounds);
+    
     self.lastRpcOperationType = @"com.alipay.antiep.sign";
     
     NSString *effectiveUid = self.myUserId.length ? self.myUserId : ([[NSUserDefaults standardUserDefaults] stringForKey:@"lastKnownUserId"] ?: @"");
@@ -3913,7 +3997,12 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                                 if (isWithinTaskActiveHours()) {
                                     [self claimVitalityStageAwardsIfNeeded];
                                     [self recordStage:@"领奖励：本批次任务已执行完毕，2.5秒后自动刷新拉取新解锁任务与阶梯大奖..."];
+                                    NSUInteger afpRefreshEpoch = afpTaskEpochNow();
                                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        if (!afpTaskEpochIsCurrent(afpRefreshEpoch)) {
+                                            [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=领奖励刷新）"];
+                                            return;
+                                        }
                                         [self queryVitalityTaskListWithForce:YES];
                                         [self claimAllVisibleRewardTaskRewardsOnWebView];
                                         [self notifyActiveH5PageToRefresh];
@@ -4031,6 +4120,31 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             gCurrentExecutingTaskAwardName = awardName;
             BOOL isMultiIncomplete = isMultiStageIncompleteTask(title, 0, 0) || [item[@"isMultiStage"] boolValue];
             gCurrentExecutingTaskIsMultiStage = isMultiIncomplete;
+
+            // v33（P1）：登记本条任务的派发时刻，并挂一个回执看门狗。
+            // 连续 90 秒没有推进（回包没回来、桥被销毁）时作废在途回包，把调度权放回队列，避免整条链卡死。
+            NSTimeInterval afpDispatchAt = [[NSDate date] timeIntervalSince1970];
+            gCurrentTaskDispatchAt = afpDispatchAt;
+            NSUInteger afpDispatchEpoch = afpTaskEpochNow();
+            NSString *afpWatchKey = [taskKey copy];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                @try {
+                    if (!afpTaskEpochIsCurrent(afpDispatchEpoch)) return;
+                    if (gCurrentTaskDispatchAt > afpDispatchAt + 0.001) return;   // 已经推进到下一项
+                    NSInteger afpPending = 0;
+                    @synchronized(self) { afpPending = (NSInteger)vitalityTaskQueue.count; }
+                    if (afpPending <= 0) return;
+                    NSString *afpCurKey = gCurrentExecutingTaskKey ?: @"";
+                    if (afpWatchKey.length && afpCurKey.length && ![afpCurKey isEqualToString:afpWatchKey]) return;
+                    [self recordStage:@"调度 · 任务回执超时（90秒）未返回，已作废在途回包并继续下一项"];
+                    afpTaskEpochReset(@"回执超时");
+                    @synchronized(self) {
+                        vitalityTaskRunning = NO;
+                        gCurrentExecutingTaskKey = nil;
+                    }
+                    [self executeNextVitalityTask];
+                } @catch (NSException *e) {}
+            });
             
             if (taskKey.length) {
                 BOOL isDone = NO;
@@ -4123,15 +4237,48 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                     [self recordStage:[NSString stringWithFormat:@"%@：正在获取签到实体并执行每日签到...", scenePrefix]];
                     [self signVitalityTask:@"" sceneCode:signScene];
                     [self queryVitalityTaskListWithForce:YES];
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        [self executeNextVitalityTask];
-                    });
-                    return;
+                } else {
+                    [self recordStage:[NSString stringWithFormat:@"%@：正在完成每日签到...", scenePrefix]];
+                    [self signVitalityTask:signId sceneCode:signScene];
                 }
-                [self recordStage:[NSString stringWithFormat:@"%@：正在完成每日签到...", scenePrefix]];
-                [self signVitalityTask:signId sceneCode:signScene];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [self executeNextVitalityTask];
+                // v33（P2）：签到不再“发了就往下走”。收到 SIGN_TODAY 才继续；没收到且还有预算就重查签到实体；
+                // 预算用尽则清空队列，绝不把未签到当成已签到去跑常规任务。
+                NSUInteger afpSignEpoch = afpTaskEpochNow();
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(7.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @try {
+                        if (!afpTaskEpochIsCurrent(afpSignEpoch)) {
+                            [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=签到回执检查）"];
+                            return;
+                        }
+                        BOOL afpSignedNow = NO;
+                        @synchronized(self) { afpSignedNow = [gDailyCompletedTasks containsObject:@"SIGN_TODAY"]; }
+                        if (!afpSignedNow) {
+                            if (afpSignRoundHasBudget()) {
+                                [self recordStage:[NSString stringWithFormat:@"签到 · 第 %ld 轮仍未收到服务端回执，重新查询签到实体（上限 %ld 轮）", (long)afpSignRoundCountForToday(), (long)kAfpSignMaxRounds]];
+                                @synchronized(self) { vitalityTaskRunning = NO; }
+                                [self queryVitalityTaskListWithForce:YES];
+                                // 列表回包不一定接管调度（running 仍是 YES，或查询没回来），4 秒后兜底推进一次
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    if (!afpTaskEpochIsCurrent(afpSignEpoch)) return;
+                                    BOOL afpKick = NO;
+                                    BOOL afpSignedChk = NO;
+                                    @synchronized(self) {
+                                        afpSignedChk = [gDailyCompletedTasks containsObject:@"SIGN_TODAY"];
+                                        afpKick = (!afpSignedChk && !vitalityTaskRunning && vitalityTaskQueue.count > 0);
+                                    }
+                                    if (afpKick) [self executeNextVitalityTask];
+                                });
+                            } else {
+                                [self recordStage:[NSString stringWithFormat:@"签到 · 今日已发起 %ld 轮仍无服务端回执，停止重试（等次日或手动签到）", (long)afpSignRoundCountForToday()]];
+                                @synchronized(self) {
+                                    [vitalityTaskQueue removeAllObjects];
+                                    vitalityTaskRunning = NO;
+                                }
+                            }
+                            return;
+                        }
+                        [self executeNextVitalityTask];
+                    } @catch (NSException *e) {}
                 });
                 return;
             } else if ([action isEqualToString:@"exchange"]) {
@@ -4181,14 +4328,23 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 NSString *capturedAwardName = [awardName copy];
                 NSString *capturedScenePrefix = [scenePrefix copy];
                 BOOL isMulti = [item[@"isMultiStage"] boolValue];
+                NSUInteger afpBrowseEpoch = afpTaskEpochNow();
                 
                 // 停留指定时长后完成任务，并等待 finishTask 写入后再提交领奖
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((seconds + 1.0) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!afpTaskEpochIsCurrent(afpBrowseEpoch)) {
+                        [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=浏览任务提交）"];
+                        return;
+                    }
                     @try {
                         [self finishVitalityTask:capturedTaskType sceneCode:capturedSceneCode taskTitle:capturedTitle];
                     } @catch (NSException *e) {}
                     
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (!afpTaskEpochIsCurrent(afpBrowseEpoch)) {
+                            [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=浏览任务领奖）"];
+                            return;
+                        }
                         // 浏览/导流类任务已后台预取 jumpUrl 并完成倒计时停留，始终提交 receiveVitalityTaskAward 尝试领奖，绝不被单个旧版 finishTask RPC 的 400000040 阻断
                         @try {
                             [self receiveVitalityTaskAward:capturedTaskType sceneCode:capturedSceneCode taskTitle:capturedTitle awardName:capturedAwardName];
@@ -4197,6 +4353,10 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                         
                         double delayAfter = 1.2 + (arc4random_uniform(500) / 1000.0);
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (!afpTaskEpochIsCurrent(afpBrowseEpoch)) {
+                                [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=浏览任务续跑）"];
+                                return;
+                            }
                             if (isMulti && taskKey.length) {
                                 @synchronized(self) {
                                     [gDailyCompletedTasks removeObject:taskKey];
@@ -4233,7 +4393,12 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 if (!isFarmScene) {
                     [self applyVitalityTask:taskType sceneCode:sceneCode taskTitle:title];
                 }
+                NSUInteger afpFinishEpoch = afpTaskEpochNow();
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!afpTaskEpochIsCurrent(afpFinishEpoch)) {
+                        [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=完成任务提交）"];
+                        return;
+                    }
                     [self finishVitalityTask:taskType sceneCode:sceneCode taskTitle:title];
                 });
             } else if ([action isEqualToString:@"receive"]) {
@@ -4258,7 +4423,12 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             if ([action isEqualToString:@"finish"]) {
                 delaySec = 2.5 + (arc4random_uniform(500) / 1000.0);
             }
+            NSUInteger afpTailEpoch = afpTaskEpochNow();
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (!afpTaskEpochIsCurrent(afpTailEpoch)) {
+                    [self recordStage:@"调度 · 陈旧定时块已丢弃（步骤=任务续跑）"];
+                    return;
+                }
                 if (isMultiIncomplete && taskKey.length) {
                     @synchronized(self) {
                         [gDailyCompletedTasks removeObject:taskKey];
@@ -4605,6 +4775,11 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
         NSString *resolvedKey = (respTaskType.length && respSceneCode.length) ? [NSString stringWithFormat:@"%@:%@", respSceneCode, respTaskType] : gCurrentExecutingTaskKey;
         
         BOOL isTaskExecOp = ([opType containsString:@"finishTask"] || [opType containsString:@"receiveTaskAward"] || [opType containsString:@"applyTask"] || [opType containsString:@"exchangeVitality"]) && ![opType containsString:@"listTask"] && ![opType containsString:@"query"];
+        // v33（P1）：跨天/换账号/回执超时之前发出、之后才回来的执行类回包，一律不写入今日状态
+        if (isTaskExecOp && afpCurrentDispatchIsStale()) {
+            [self recordStage:[NSString stringWithFormat:@"调度 · 陈旧回包已忽略（操作=%@，任务=%@）", opType ?: @"-", gCurrentExecutingTaskKey ?: @"-"]];
+            return;
+        }
         if (isTaskExecOp) {
             BOOL isSuccess = [resCode isEqualToString:@"100000000"] || [resCode isEqualToString:@"1000"] || [resCode isEqualToString:@"SUCCESS"] || [data[@"success"] boolValue] || [args[@"success"] boolValue] || [resDesc containsString:@"处理成功"] || [resDesc containsString:@"成功"];
             if (!isSuccess && ![resCode isEqualToString:@"400000040"] && resCode.length) {
@@ -4661,6 +4836,10 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 }
             }
         } else if (isAntiepSignOp || hasSignModel || isSignResp) {
+            if (isAntiepSignOp && afpCurrentDispatchIsStale()) {
+                [self recordStage:@"调度 · 陈旧签到回包已忽略（早于代际重置）"];
+                return;
+            }
             NSDictionary *signModel = [data[@"signModel"] isKindOfClass:NSDictionary.class] ? data[@"signModel"] : ([args[@"signModel"] isKindOfClass:NSDictionary.class] ? args[@"signModel"] : nil);
             BOOL isSigned = [signModel[@"signed"] boolValue];
             BOOL isExplicitFailure = [resCode isEqualToString:@"1400000004"] || [resDesc containsString:@"不存在"] || [resDesc containsString:@"失败"] || (data[@"success"] != nil && ![data[@"success"] boolValue]);
@@ -4673,6 +4852,9 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 (isAntiepSignOp && [resCode isEqualToString:@"100000000"] && (data[@"continuousCount"] || args[@"continuousCount"]))
             );
             if (isSuccessSign) {
+                // v33（P2）：签到成功以服务端回执为准，记下“今日已确认”，并归还轮次预算
+                afpSignMarkConfirmed();
+                afpSignRoundReset();
                 BOOL alreadySigned = NO;
                 @synchronized(self) {
                     alreadySigned = [gDailyCompletedTasks containsObject:@"SIGN_TODAY"];
@@ -4702,7 +4884,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                         [self queryVitalityTaskListWithForce:YES];
                     });
                 }
-            } else if (signModel && !isSigned && !isAntiepSignOp) {
+            } else if (signModel && !isSigned && !isAntiepSignOp && !afpSignConfirmedToday()) {
                 // queryCommonSign 明确返回今日未签到，立即清除可能存在的本地误缓存，并提取 entityId 主动发起签到
                 @synchronized(self) {
                     if ([gDailyCompletedTasks containsObject:@"SIGN_TODAY"]) {
@@ -4819,12 +5001,13 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             if (isSignedToday) {
                 @synchronized(self) {
                     if (![gDailyCompletedTasks containsObject:signTaskKey]) {
+                        afpSignMarkConfirmed();
                         [gDailyCompletedTasks addObject:signTaskKey];
                         saveDailyTaskCache();
                         [self recordStage:@"领奖励：检测到今日已完成能量签到，直接执行常规任务与阶梯大奖"];
                     }
                 }
-            } else if (signId.length) {
+            } else if (signId.length && !afpSignConfirmedToday()) {
                 // 服务端明确未签到，立即清除可能存在的本地误缓存
                 @synchronized(self) {
                     if ([gDailyCompletedTasks containsObject:signTaskKey]) {
@@ -6591,6 +6774,12 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 
 - (void)setMyUserId:(NSString *)myUserId {
     if (![myUserId isKindOfClass:NSString.class] || !myUserId.length) return;
+    NSString *afpOldUid = _myUserId;
+    if (afpOldUid.length && ![afpOldUid isEqualToString:myUserId]) {
+        // v33（P1）：换账号时把上一账号的在途回包与已排好的定时块整批作废
+        afpTaskEpochReset(@"换账号");
+        sAfpSignConfirmedDate = nil;
+    }
     _myUserId = [myUserId copy];
     [[NSUserDefaults standardUserDefaults] setObject:_myUserId forKey:@"lastKnownUserId"];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -9089,6 +9278,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                         NSString *signKey = [record objectForKey:@"signKey"];
                         BOOL isSigned = [record[@"signed"] boolValue];
                         if(([signKey isEqualToString:currSignKey] || [signKey isEqualToString:getCurrentDateString()]) && !isSigned){
+                            // v33（P2）：今天已拿到签到成功回执，这条首页“未签到”记录按旧数据处理
+                            if (afpSignConfirmedToday()) continue;
                             if(signId.length){
                                 static NSTimeInterval sLastSignAttemptTime = 0;
                                 NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -9105,6 +9296,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
                                 }
                             }
                         } else if (([signKey isEqualToString:currSignKey] || [signKey isEqualToString:getCurrentDateString()]) && isSigned) {
+                            afpSignMarkConfirmed();
                             @synchronized(self) {
                                 if (![gDailyCompletedTasks containsObject:@"SIGN_TODAY"]) {
                                     [gDailyCompletedTasks addObject:@"SIGN_TODAY"];
@@ -9122,7 +9314,8 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
             NSDictionary *daysVO = [contSignVO[@"continuousSignDaysVO"] isKindOfClass:NSDictionary.class] ? contSignVO[@"continuousSignDaysVO"] : nil;
             if (daysVO) {
                 BOOL isSigned = [daysVO[@"signed"] boolValue];
-                if (!isSigned) {
+                // v33（P2）：今天已拿到签到成功回执时，首页这条“未签到”多半是旧数据，不清缓存也不重复签到
+                if (!isSigned && !afpSignConfirmedToday()) {
                     @synchronized(self) {
                         if ([gDailyCompletedTasks containsObject:@"SIGN_TODAY"]) {
                             [gDailyCompletedTasks removeObject:@"SIGN_TODAY"];
