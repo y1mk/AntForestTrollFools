@@ -8857,10 +8857,12 @@ static NSString *sManorFeedBgOffDate = nil;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     NSString *memo = [NSString stringWithFormat:@"%@", (resData[@"memo"] ?: (dict[@"memo"] ?: @""))];
     NSString *code = [NSString stringWithFormat:@"%@", (resData[@"resultCode"] ?: (dict[@"resultCode"] ?: @""))];
-    BOOL ok = ([memo.uppercaseString isEqualToString:@"SUCCESS"] || [code isEqualToString:@"100"] || [code isEqualToString:@"SUCCESS"]);
     NSInteger curStock = -1;
     BOOL hasStock = (resData[@"foodStock"] != nil);
     if (hasStock) curStock = [resData[@"foodStock"] integerValue];
+    // v39.1：对齐上游 3.3.0——后台 feedAnimal 回包常缺 memo/resultCode，但带 foodStock 字段即视为收到回执；
+    // 是否真的投喂成功，再由下面的扣料比对 + 饭盆状态同步二次结账，不会凭字段存在就误记成功。
+    BOOL ok = ([memo.uppercaseString isEqualToString:@"SUCCESS"] || [code isEqualToString:@"100"] || [code isEqualToString:@"SUCCESS"] || hasStock);
     
     if (!ok) {
         NSString *why = (memo.length ? memo : (code.length ? code : @"无回执"));
