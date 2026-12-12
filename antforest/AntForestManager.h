@@ -76,7 +76,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (assign, nonatomic) BOOL enableAutoPatrolNew; // 新版保护地大富翁自动掷骰子与任务
 @property (assign, nonatomic) BOOL enableAutoRewardTasks; // 任务中心自动签到、做任务与领奖励
 @property (nonatomic, copy) NSString *rewardTaskStartTime; // 领奖励等日常任务每日开始时间，格式 HH:mm，默认 @"07:00"
-@property (assign, nonatomic) BOOL enableAutoAIFish; // AI摸鱼自动任务与摸鱼次数
+@property (assign, nonatomic) BOOL enableAutoAIFish; // AI摸鱼自动任务、领奖、点赞与收被赞气泡
+@property (assign, nonatomic) BOOL enableAutoAIFishTouch; // v39：AI摸鱼自动连摸 touchfish 与自动救鱼 rescueFish（独立开关，默认开）
 @property (assign, nonatomic) BOOL enableAutoDodoTasks; // 神奇物种自动做任务与领抽卡道具
 @property (assign, nonatomic) BOOL enableAutoFarmTasks; // 芭芭农场做任务集肥料与小鸡肥料自动领取
 @property (assign, nonatomic) BOOL enableDiagCapture; // v32：轻量诊断抓包（默认关，仅记回包摘要与计数）

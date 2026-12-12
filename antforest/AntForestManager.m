@@ -1485,7 +1485,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v37）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39）", __DATE__, __TIME__]];
         }
     }
     
@@ -6439,7 +6439,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             NSString *fStatus = [data[@"fishStatus"] isKindOfClass:NSString.class] ? data[@"fishStatus"] : @"";
             
             // 若本次回包是 rescueFish 成功（寻回/解救成功），立即重置冷却并重新拉取 homepage 以触发全部剩余摸鱼次数
-            if (fishBridge && [opType containsString:@"rescueFish"] && [data[@"success"] boolValue]) {
+            if (self.enableAutoAIFishTouch && fishBridge && [opType containsString:@"rescueFish"] && [data[@"success"] boolValue]) {
                 sAIFishExhaustedUntil = 0;
                 [self recordStage:@"AI摸鱼：已自动寻回/解救小鱼，正在重新拉取可用摸鱼次数..."];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -6461,7 +6461,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                               [fStatus.uppercaseString containsString:@"EXPIRE"] ||
                               [fStatus.uppercaseString containsString:@"RESTORE"] ||
                               (myFish != nil && isZeroChancePre && sAIFishTouchesInCycle == 0);
-            if (fishBridge && needRescue && ![opType containsString:@"rescueFish"] && (nowFish - sLastAIFishRescueAt >= 900.0)) {
+            if (self.enableAutoAIFishTouch && fishBridge && needRescue && ![opType containsString:@"rescueFish"] && (nowFish - sLastAIFishRescueAt >= 900.0)) {
                 sLastAIFishRescueAt = nowFish;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     NSString *tsRescue = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
@@ -6471,9 +6471,9 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 });
             }
             
-            // E. 自动连摸（仅对 homepage / touchfish 回包触发，避免被 queryNeedAppraiseFishList 误触发）
+            // E. 自动连摸（仅对 homepage / touchfish 回包触发，避免被 queryNeedAppraiseFishList 误触发；v39 起受独立开关 enableAutoAIFishTouch 控制）
             BOOL isTouchOrHomePayload = (myFish != nil || touchRewards.count > 0 || data[@"graffitiExpireTime"] != nil || [opType containsString:@"touchfish"] || [opType containsString:@"antaifish.h5.homepage"]);
-            if (isTouchOrHomePayload) {
+            if (self.enableAutoAIFishTouch && isTouchOrHomePayload) {
                 BOOL touchFailed = ((data[@"success"] != nil && ![data[@"success"] boolValue]) && ![resCode isEqualToString:@"FISH_NOT_CAPTURED"]) ||
                                    [resCode containsString:@"NO_TOUCH"] || [resCode containsString:@"NO_CHANCE"] || [resCode containsString:@"LIMIT"] ||
                                    [resDesc containsString:@"次数不足"] || [resDesc containsString:@"用完"] || [resDesc containsString:@"没有摸鱼次数"] || [resDesc containsString:@"已达上限"];
@@ -9101,13 +9101,12 @@ static NSTimeInterval sManorFeedCheckLastTime = 0;
     
     static NSTimeInterval lastCheckTime = 0;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (!force) {
-        if (now - lastCheckTime < 15.0) return;
-        lastCheckTime = now;
-    } else {
-        lastCheckTime = now;
-        sManorFeedCheckLastTime = 0;
-    }
+    // v38：force 也保留 20 秒下限，避免桥反复重绑时把体检打成 10 秒级连发；
+    // force 只用来清零投喂检查窗口（sManorFeedCheckLastTime），不再绕过全部节流。
+    NSTimeInterval minGap = force ? 20.0 : 15.0;
+    if (now - lastCheckTime < minGap) return;
+    lastCheckTime = now;
+    if (force) sManorFeedCheckLastTime = 0;
     
     self.isManorChickenEating = NO;
     
@@ -9389,9 +9388,15 @@ static NSTimeInterval sManorFeedCheckLastTime = 0;
             } else if (dict[@"foodStock"]) {
                 foodStock = [dict[@"foodStock"] integerValue];
             }
+            BOOL foodStockFieldPresent = (subFarm[@"foodStock"] != nil) || (resData[@"foodStock"] != nil) || (dict[@"foodStock"] != nil);
             NSInteger foodStockLimit = [subFarm[@"foodStockLimit"] respondsToSelector:@selector(integerValue)] ? [subFarm[@"foodStockLimit"] integerValue] : ([resData[@"foodStockLimit"] respondsToSelector:@selector(integerValue)] ? [resData[@"foodStockLimit"] integerValue] : 1800);
-            if (foodStock > 0 || subFarm[@"foodStock"] != nil) {
+            if (foodStock > 0 || foodStockFieldPresent) {
                 self.lastManorFoodStock = foodStock;
+            }
+            // v38：本次回包完全没带存量字段时，用上次已知存量兜底，
+            // 否则会把「缺字段」误判成 0g 背包，直接挡掉投喂（日志出现 1756g 与 0g 自相矛盾）。
+            if (!foodStockFieldPresent && foodStock <= 0 && self.lastManorFoodStock > 0) {
+                foodStock = self.lastManorFoodStock;
             }
             if (foodStockLimit > 0) {
                 self.lastManorFoodStockLimit = foodStockLimit;
@@ -10348,12 +10353,13 @@ static BOOL oceanPlanLoggedThisRound = NO;
             }
         }
         if (self.lastPkInteractionTime > 0 && now - self.lastPkInteractionTime < kPkInteractionAvoidanceDuration) {
-            [self recordStage:@"诊断 · 收取延后：用户正在浏览PK榜，5秒后自动重试"];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (self.enableAutoCollect && !self.isScanRunning && self.jsBridge) {
-                    [self autoCollectBubblesWithRush:isRush];
-                }
-            });
+            // v38：不再排 5 秒自重试。原逻辑在 PK 活动期内会形成「撞窗口→5s 后重试→又撞窗口」的接力自旋，
+            // 把 60 秒循环打成 5~10 秒一轮。本轮直接跳过，交给后台定时器下一轮触发。
+            static NSTimeInterval sLastPkYieldLogAt = 0;
+            if (now - sLastPkYieldLogAt > 60.0) {
+                sLastPkYieldLogAt = now;
+                [self recordStage:@"诊断 · 收取延后：正在 PK 活动窗口，本轮跳过，由后台循环下一轮处理"];
+            }
             return;
         }
         self.lastScanStartTime = now;
@@ -10956,8 +10962,9 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
         return YES;
     }
     if (pkCollectMatchedKeys(resData, dict, pkStrongFieldKeys(), nil)) return YES;
-    if (pkCollectMatchedKeys(resData, dict, pkWeakFieldKeys(), nil)) return YES;
     if (pkCollectMatchedKeys(resData, dict, pkOnlyContainerKeys(), nil)) return YES;
+    // v38：弱段位/横幅字段（rankDisplayParamsVO、promoteLineEnergy、seasonInfo 等）在首页/总榜/
+    // 农场回包里也会出现，单独命中不算 PK，避免把 enterFarm/listFarmTask 等包误判成 PK 榜收割。
     return NO;
 }
 
