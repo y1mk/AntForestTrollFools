@@ -6038,10 +6038,9 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 return;
             }
             
-            NSString *action = [item[@"action"] isKindOfClass:NSString.class] ? [item[@"action"] copy] : @"";
             NSString *title = [item[@"title"] isKindOfClass:NSString.class] ? [item[@"title"] copy] : @"任务";
             NSString *awardName = [item[@"awardName"] isKindOfClass:NSString.class] ? [item[@"awardName"] copy] : @"奖励";
-            NSString *taskType = [item[@"taskType"] isKindOfClass:NSString.class] ? [item[@"taskType"] copy] : @"";
+            // action / taskType 复用上方出队诊断段已声明的同名局部变量，避免同作用域重复定义
             NSString *sceneTag = isFarmScene ? @"FARM" :
                                 (isMonopolyScene ? @"MONOPOLY" :
                                 (isOceanScene ? @"OCEAN" :
