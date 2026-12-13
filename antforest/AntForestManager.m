@@ -2511,6 +2511,7 @@ static NSString *gCurrentExecutingTaskAwardName = nil;
 static BOOL gCurrentExecutingTaskIsMultiStage = NO;
 static NSMutableDictionary<NSString *, NSNumber *> *gFarmTaskRetryCounts = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *gVitalityTaskRetryCounts = nil;
+static BOOL sVitalityRefreshPending = NO;
 // v35：森林寻宝「消耗活力值得机会」每天可兑 2 次——第一次兑换后要再点一次「去兑换」才真正到手，
 // 这里按「场景:任务」计数，保证每天恰好补第二次、且绝不超量（跨天自动清零）。
 static NSMutableDictionary<NSString *, NSNumber *> *gVitalityExchangeCounts = nil;
@@ -2704,6 +2705,50 @@ static void saveDailyTaskCache(void) {
     [defaults setObject:[gDailyCompletedTasks allObjects] forKey:@"vitality_daily_completed"];
     [defaults setObject:[gDailyFailedTasks allObjects] forKey:@"vitality_daily_failed"];
     [defaults synchronize];
+}
+
+- (void)clearDailyTaskCache:(BOOL)includeCompleted {
+    @synchronized(self) {
+        // 待执行队列与当前执行态复位，避免旧任务在缓存清空后继续回写
+        if (vitalityTaskQueue) [vitalityTaskQueue removeAllObjects];
+        vitalityTaskRunning = NO;
+        sVitalityRefreshPending = NO;
+        gCurrentExecutingTaskKey = nil;
+        gCurrentExecutingTaskTitle = nil;
+        gCurrentExecutingTaskAwardName = nil;
+        gCurrentExecutingTaskIsMultiStage = NO;
+
+        if (!gDailyFailedTasks) gDailyFailedTasks = [NSMutableSet set];
+        else [gDailyFailedTasks removeAllObjects];
+        if (!gVitalityTaskRetryCounts) gVitalityTaskRetryCounts = [NSMutableDictionary dictionary];
+        else [gVitalityTaskRetryCounts removeAllObjects];
+        if (!gLastTaskRightsTimes) gLastTaskRightsTimes = [NSMutableDictionary dictionary];
+        else [gLastTaskRightsTimes removeAllObjects];
+        if (!gDailyTaskExecCounts) gDailyTaskExecCounts = [NSMutableDictionary dictionary];
+        else [gDailyTaskExecCounts removeAllObjects];
+        if (!gFarmTaskRetryCounts) gFarmTaskRetryCounts = [NSMutableDictionary dictionary];
+        else [gFarmTaskRetryCounts removeAllObjects];
+        if (!gDailyLoggedClaimKeys) gDailyLoggedClaimKeys = [NSMutableSet set];
+        else [gDailyLoggedClaimKeys removeAllObjects];
+
+        if (includeCompleted) {
+            // 保留今日签到标记 SIGN_TODAY，避免误清签到前置状态；其余已完成记录一并清空
+            NSMutableSet *kept = [NSMutableSet set];
+            if ([gDailyCompletedTasks containsObject:@"SIGN_TODAY"]) [kept addObject:@"SIGN_TODAY"];
+            gDailyCompletedTasks = kept;
+        }
+
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setObject:gDailyFailedTasks.allObjects forKey:@"vitality_daily_failed"];
+        if (includeCompleted) {
+            [defaults setObject:gDailyCompletedTasks.allObjects forKey:@"vitality_daily_completed"];
+        }
+        [defaults synchronize];
+
+        // 作废已排好的陈旧定时块，旧回调回来时按代际丢弃
+        afpTaskEpochReset(@"手动清缓存");
+    }
+    [self recordStage:[NSString stringWithFormat:@"任务缓存已手动清除（解除失败拉黑%@）", includeCompleted ? @"，已完成记录一并清空" : @"，已完成记录保留"]];
 }
 
 static BOOL isSafeRewardTask(NSString *taskType, NSString *title) {
@@ -5753,7 +5798,6 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
 
 static BOOL sHasPerformedWorkInCurrentVitalityRound = NO;
 static NSInteger sVitalityAutoRefreshRounds = 0;
-static BOOL sVitalityRefreshPending = NO;
 static const NSInteger kMaxVitalityAutoRefreshRounds = 8;
 
 - (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -6333,11 +6377,10 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                             }
                             if (isMulti && taskKey.length) {
                                 @synchronized(self) {
-                                    // 仅移除已完成缓存以便多阶段推进，绝不抹除 gDailyFailedTasks（防止 400000040 不可做任务死循环反复等 30 秒）
-                                    if (![gDailyFailedTasks containsObject:taskKey]) {
-                                        [gDailyCompletedTasks removeObject:taskKey];
-                                        saveDailyTaskCache();
-                                    }
+                                    // 对齐 v34：多阶段任务续跑成功后，同时撤销已完成与失败缓存，允许下一轮重新推进（失败拉黑仅由轮次熔断在入队前控制）
+                                    [gDailyCompletedTasks removeObject:taskKey];
+                                    [gDailyFailedTasks removeObject:taskKey];
+                                    saveDailyTaskCache();
                                 }
                             }
                             [self executeNextVitalityTask];
@@ -7779,13 +7822,15 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 
             // 进度感知防死循环熔断：仅当多轮任务真实推进了 rightsTimes（如 0/6 -> 1/6 -> 2/6）才清零重试计数；
             // 若连续尝试无进度，无论 rightsTimesLimit 多大均在 maxRetries=3 内立即熔断
+            NSInteger prevRights = -1;
             @synchronized(self) {
                 if (!gLastTaskRightsTimes) gLastTaskRightsTimes = [NSMutableDictionary dictionary];
                 NSNumber *prevRightsNum = gLastTaskRightsTimes[taskKey];
-                if (prevRightsNum != nil && rightsTimes > [prevRightsNum integerValue]) {
+                if (prevRightsNum != nil) prevRights = [prevRightsNum integerValue];
+                if (prevRightsNum != nil && rightsTimes > prevRights) {
                     gVitalityTaskRetryCounts[taskKey] = @0;
                 }
-                if (prevRightsNum == nil || rightsTimes > [prevRightsNum integerValue]) {
+                if (prevRightsNum == nil || rightsTimes > prevRights) {
                     gLastTaskRightsTimes[taskKey] = @(rightsTimes);
                 }
             }
@@ -7812,7 +7857,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 } else if ([sceneCode containsString:@"LEYUAN"] || [sceneCode containsString:@"GAME"] || [sceneCode containsString:@"COMMON"]) {
                     moduleTag = @"绿洲乐园";
                 }
-                [self recordStage:[NSString stringWithFormat:@"%@：任务 [%@] 连续多次尝试未成功，判定需端内手动交互，跳过本轮", moduleTag, taskTitle]];
+                [self recordStage:[NSString stringWithFormat:@"%@：进度感知熔断 | 标识:%@ | 重试:%ld/%ld | 上次进度:%ld | 当前进度:%ld | 上限:%ld | 标题:%@", moduleTag, taskKey, (long)vRetries, (long)maxRetries, (long)prevRights, (long)rightsTimes, (long)rightsTimesLimit, taskTitle]];
                 continue;
             }
             

@@ -2256,9 +2256,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIButton *diagCapture = [self settingsButtonWithTitle:@"诊断抓包（轻量摘要）" detail:@"默认关；只记回包标签与计数，不存完整报文，几乎零开销" icon:@"waveform.path.ecg" action:nil];
     UISwitch *diagCaptureSwitch = [[UISwitch alloc] init]; diagCaptureSwitch.on = AntForestManager.sharedInstance.enableDiagCapture; diagCaptureSwitch.translatesAutoresizingMaskIntoConstraints = NO; [diagCaptureSwitch addTarget:self action:@selector(toggleDiagCapture:) forControlEvents:UIControlEventValueChanged]; [diagCapture addSubview:diagCaptureSwitch];
 
+    UIButton *clearCache = [self settingsButtonWithTitle:@"清除今日任务缓存" detail:@"解除被熔断拉黑的失败任务并重新尝试；可选是否一并清空已完成记录" icon:@"arrow.counterclockwise.circle" action:@selector(clearTaskCache)];
+
     UIButton *diagExport = [self settingsButtonWithTitle:@"导出诊断日志" detail:@"把最近 400 条回包摘要写成 txt 并弹出分享" icon:@"square.and.arrow.up" action:@selector(exportDiagLog)];
 
-    [contentView addSubview:quietTipCard]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:aiFishTouch]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife]; [contentView addSubview:diagCapture]; [contentView addSubview:diagExport];
+    [contentView addSubview:quietTipCard]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:aiFishTouch]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife]; [contentView addSubview:diagCapture]; [contentView addSubview:clearCache]; [contentView addSubview:diagExport];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -2285,7 +2287,8 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [patrolNew.topAnchor constraintEqualToAnchor:manorHire.bottomAnchor constant:12], [patrolNew.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [patrolNew.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [patrolNew.heightAnchor constraintEqualToConstant:70],
         [ecoLife.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [ecoLife.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [ecoLife.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [ecoLife.heightAnchor constraintEqualToConstant:70],
         [diagCapture.topAnchor constraintEqualToAnchor:ecoLife.bottomAnchor constant:12], [diagCapture.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagCapture.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagCapture.heightAnchor constraintEqualToConstant:70],
-        [diagExport.topAnchor constraintEqualToAnchor:diagCapture.bottomAnchor constant:12], [diagExport.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagExport.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagExport.heightAnchor constraintEqualToConstant:70],
+        [clearCache.topAnchor constraintEqualToAnchor:diagCapture.bottomAnchor constant:12], [clearCache.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [clearCache.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [clearCache.heightAnchor constraintEqualToConstant:70],
+        [diagExport.topAnchor constraintEqualToAnchor:clearCache.bottomAnchor constant:12], [diagExport.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagExport.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagExport.heightAnchor constraintEqualToConstant:70],
         [diagExport.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
@@ -2418,6 +2421,32 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         share.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
     }
     [self presentViewController:share animated:YES completion:nil];
+}
+
+- (void)clearTaskCache {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除今日任务缓存" message:@"被熔断拉黑的失败任务都会解除并在下一轮重新尝试，请选择是否一并清空已完成记录：" preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"仅解除失败任务（保留已完成）" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [AntForestManager.sharedInstance clearDailyTaskCache:NO];
+        UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"已清除" message:@"失败/被拉黑任务已解除，将在下一轮扫描重新尝试；今日已完成记录保留。" preferredStyle:UIAlertControllerStyleAlert];
+        [ok addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ok animated:YES completion:nil];
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空全部任务缓存（含已完成）" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        [AntForestManager.sharedInstance clearDailyTaskCache:YES];
+        UIAlertController *ok = [UIAlertController alertControllerWithTitle:@"已清除" message:@"今日已完成与失败记录均已清空；此前已领取过的任务可能被重新尝试。" preferredStyle:UIAlertControllerStyleAlert];
+        [ok addAction:[UIAlertAction actionWithTitle:@"知道了" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ok animated:YES completion:nil];
+    }]];
+
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    if (alert.popoverPresentationController) {
+        alert.popoverPresentationController.sourceView = self.view;
+        alert.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)toggleAutoPatrolNew:(UISwitch *)sender { AntForestManager.sharedInstance.enableAutoPatrolNew = sender.on; [NSUserDefaults.standardUserDefaults setBool:sender.on forKey:@"enableAutoPatrolNew"]; [AntForestManager.sharedInstance recordStage:[NSString stringWithFormat:@"新版保护地（大富翁） · 功能已%@", sender.on ? @"开启" : @"关闭"]]; }
