@@ -1694,7 +1694,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.11）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.12）", __DATE__, __TIME__]];
         }
     }
     
@@ -13537,6 +13537,28 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                     if (pArr) {
                         for (NSDictionary *dic in pArr) {
                             NSString *type = [dic objectForKey:@"type"] ?: [dic objectForKey:@"propGroup"] ?: @"";
+                            // v39.5.12 罩探针（只读，不改任何收取/暂停行为）：摸清保护罩道具的时长字段名、数值单位与剩余小时，供分级暂停定级
+                            if ([dic isKindOfClass:NSDictionary.class]) {
+                                NSArray *probeCandidates = @[@"endTime", @"endTimeMs", @"remainTime", @"remainTimeMs", @"expireTime", @"expireTimeMs", @"validTime", @"duration", @"remainSeconds", @"remainTimeSecond", @"expireSeconds"];
+                                NSMutableArray *probeFields = [NSMutableArray array];
+                                long long probeNowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+                                for (NSString *fk in probeCandidates) {
+                                    id fv = dic[fk];
+                                    if (fv == nil) continue;
+                                    long long fvNum = [fv respondsToSelector:@selector(longLongValue)] ? [fv longLongValue] : 0;
+                                    NSString *unitGuess = @"?";
+                                    double remainH = -1.0;
+                                    if (fvNum > 1000000000000LL) { remainH = (fvNum - probeNowMs) / 3600000.0; unitGuess = @"ms"; }
+                                    else if (fvNum > 1000000000LL) { remainH = (fvNum - probeNowMs / 1000.0) / 3600.0; unitGuess = @"s"; }
+                                    [probeFields addObject:[NSString stringWithFormat:@"%@=%@(%@,剩%.1fh)", fk, fv, unitGuess, remainH]];
+                                }
+                                NSString *probeKeys = [[dic.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","];
+                                NSString *probeIsShield = ([type containsString:@"Shield"] || [type containsString:@"shield"]) ? @"是" : @"否";
+                                [self pkDiagRecord:[NSString stringWithFormat:@"[罩探针] uid:%@ type=%@ shield=%@ 时长字段={%@} 全部键=[%@]",
+                                    userId.length ? userId : @"-", type, probeIsShield,
+                                    probeFields.count ? [probeFields componentsJoinedByString:@";"] : @"无", probeKeys]
+                                    key:@"shieldprobe" limit:20];
+                            }
                             if ([type containsString:@"Shield"] || [type containsString:@"shield"]) {
                                 [self recordStage:@"诊断 · 好友气泡回包：检测到保护罩，跳过该好友"];
                                 if (userId.length) {
