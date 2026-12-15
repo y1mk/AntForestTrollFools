@@ -568,6 +568,13 @@ static BOOL isWithinReviveHours(void) {
     return (comp.hour >= 6 && comp.hour <= 23);
 }
 
+// v39.5.9：光盘行动（餐前/餐后打卡、照片上传与 tick）仅在日间窗口 06:00–22:00 执行，深夜/凌晨不主动发起
+static BOOL isWithinEcoLifeDaylightHours(void) {
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    NSDateComponents *comp = [calendar components:NSCalendarUnitHour fromDate:[NSDate date]];
+    return (comp.hour >= 6 && comp.hour < 22);
+}
+
 static BOOL canReviveFriendBubble(NSDictionary *dictRank) {
     if (![dictRank isKindOfClass:NSDictionary.class]) return NO;
     
@@ -1687,7 +1694,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.8）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.9）", __DATE__, __TIME__]];
         }
     }
     
@@ -2427,6 +2434,10 @@ static NSMutableDictionary *friendOceanCleanCounts = nil;
 static NSTimeInterval sOceanRiskCooldownUntil = 0;
 static NSTimeInterval sLastOceanSweepTime = 0;
 
+// v39.5.9：神奇海洋仅清理自己海域，好友海域一律不清理。
+// 置 NO 后：好友榜拉取(queryUserRanking)、可清探测(fillUserFlag)、候选入队(scanOceanForFriends)、cleanFriendOcean 整条链停用；自己海域 cleanMyOcean 不受影响。
+static const BOOL kOceanCleanFriendSeaEnabled = NO;
+
 -(void)cleanMyOceanThoroughly {
     if (!isWithinTaskActiveHours()) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -2458,6 +2469,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 
 //清理朋友的海域（对齐 Sesame-GR：先 queryFriendPage 再 cleanFriendOcean）
 -(void)cleanFriendsOcean:(NSString*)uid{
+    if (!kOceanCleanFriendSeaEnabled) return;   // v39.5.9：只清自己海域，不发好友海域清理请求
     if (!isWithinTaskActiveHours()) return;
     if (!uid.length) return;
     self.lastCleanedOceanUserId = uid;
@@ -2484,6 +2496,7 @@ static NSTimeInterval sLastOceanSweepTime = 0;
 }
 
 -(void)queryOceanFriendList {
+    if (!kOceanCleanFriendSeaEnabled) return;   // v39.5.9：只清自己海域，不拉好友排行榜探测可清理好友
     if (!isWithinTaskActiveHours()) {
         static NSTimeInterval sLastSilentOceanLog = 0;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
@@ -4411,6 +4424,12 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         sEcoLifeInProgress = NO;
         return;
     }
+    if (!isWithinEcoLifeDaylightHours()) {   // v39.5.9：夜间兜底拦截，不发起光盘照片上传
+        sEcoLifeInProgress = NO;
+        sEcoLifeUploadBeforePending = NO;
+        sEcoLifeUploadAfterPending = NO;
+        return;
+    }
     BOOL isBefore = [operateType isEqualToString:@"BEFORE_MEALS"];
     double conf1 = isBefore ? 0.16571736 : 0.00040030346;
     double conf2 = isBefore ? 0.07448776 : 0.99891376;
@@ -4469,6 +4488,11 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         sEcoLifeInProgress = NO;
         return;
     }
+    if (!isWithinEcoLifeDaylightHours()) {   // v39.5.9：夜间兜底拦截，不查询光盘打卡状态
+        sEcoLifeInProgress = NO;
+        sEcoLifeDishQueryPending = NO;
+        return;
+    }
     sEcoLifeDishQueryPending = YES;
     NSString *ts = [NSString stringWithFormat:@"%ld", (long)([[NSDate date] timeIntervalSince1970] * 1000)];
     NSString *urlHome = [self effectiveUrlForBridge:bridge] ?: @"https://render.alipay.com/p/yuyan/180020010001247580/home.html";
@@ -4478,6 +4502,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
 
 -(void)runBackgroundEcoLifeWithForce:(BOOL)force {
     if (!self.enableAutoEcoLife || !isWithinTaskActiveHours()) return;
+    if (!isWithinEcoLifeDaylightHours()) return;   // v39.5.9：光盘行动只在日间 06:00–22:00 完成，深夜不跑
     if (afWaterGateActive()) return;   // v35：浇水期间不跑光盘行动（会产能量）
     PSDJsBridge *bridge = self.jsBridge;
     if (!bridge) return;
@@ -4532,7 +4557,19 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
     }
     
     if (!self.enableAutoEcoLife) return;
-    
+
+    // v39.5.9：夜间（非 06:00–22:00）只做上方被动照片 ID 捕获，不继续主动开通/查询/上传/打卡链式动作
+    if (!isWithinEcoLifeDaylightHours()) {
+        sEcoLifeInProgress = NO;
+        sEcoLifeHomePending = NO;
+        sEcoLifeOpenPending = NO;
+        sEcoLifeDishQueryPending = NO;
+        sEcoLifeUploadBeforePending = NO;
+        sEcoLifeUploadAfterPending = NO;
+        sEcoLifeDishTickPending = NO;
+        return;
+    }
+
     // 1. queryHomePage 回包：检查是否已开通绿色行动，再做日常绿色打卡 + 光盘查询
     if ([respId containsString:@"rpc_ecolife_home_"] || (sEcoLifeHomePending && innerData && (innerData[@"actionListVO"] != nil || innerData[@"openStatus"] != nil))) {
         sEcoLifeHomePending = NO;
@@ -11444,6 +11481,7 @@ static const NSUInteger kOceanMaxCleanPerRound = 20;
 static BOOL oceanPlanLoggedThisRound = NO;
 
 -(void)scanOceanForFriends:(NSArray<NSString *> *)friendIds {
+    if (!kOceanCleanFriendSeaEnabled) return;   // v39.5.9：只清自己海域，好友候选不入队
     if (!self.enableCleanOcean || !friendIds.count) return;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -12792,7 +12830,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                 
                 // 对齐 Sesame-GR：解析 queryUserRanking / fillUserFlag 返回的 fillFlagVOList（仅收集 canClean == true 的好友）
                 NSArray *fillFlags = [resData[@"fillFlagVOList"] isKindOfClass:NSArray.class] ? resData[@"fillFlagVOList"] : ([dict[@"fillFlagVOList"] isKindOfClass:NSArray.class] ? dict[@"fillFlagVOList"] : nil);
-                if (fillFlags.count && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
+                if (kOceanCleanFriendSeaEnabled && fillFlags.count && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
                     NSMutableArray<NSString *> *cleanableFriends = [NSMutableArray array];
                     for (id f in fillFlags) {
                         if (![f isKindOfClass:NSDictionary.class]) continue;
@@ -12809,7 +12847,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                 }
                 // 对齐 Sesame-GR：若 queryUserRanking 返回 allRankingList 超过 20 位，按每 20 位分批调 fillUserFlag 探测后续好友的 canClean 标记
                 NSArray *allRank = [resData[@"allRankingList"] isKindOfClass:NSArray.class] ? resData[@"allRankingList"] : ([dict[@"allRankingList"] isKindOfClass:NSArray.class] ? dict[@"allRankingList"] : nil);
-                if (allRank.count > 20 && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
+                if (kOceanCleanFriendSeaEnabled && allRank.count > 20 && ![[NSUserDefaults standardUserDefaults] boolForKey:@"oceanLimitReachedToday"]) {
                     NSMutableArray<NSString *> *extraIds = [NSMutableArray array];
                     for (NSUInteger i = 20; i < allRank.count && extraIds.count < 200; i++) {
                         id f = allRank[i];
@@ -12843,7 +12881,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                     }
                 }
             }
-            if (isOceanRespContext && [list isKindOfClass:NSArray.class] && list.count > 0) {
+            if (kOceanCleanFriendSeaEnabled && isOceanRespContext && [list isKindOfClass:NSArray.class] && list.count > 0) {
                 NSNumber *canClearFriendSeaToday = resData[@"canClearFriendSeaToday"] ?: resData[@"canCleanFriendSea"] ?: resData[@"canClearFriendSea"] ?: resData[@"canClearSea"];
                 NSInteger todayCleaned = [resData[@"todayCleanCount"] integerValue] ?: [resData[@"cleanedCount"] integerValue] ?: [resData[@"todayCleanedCount"] integerValue];
                 if ((canClearFriendSeaToday && [canClearFriendSeaToday boolValue] == NO) || todayCleaned >= 20) {
