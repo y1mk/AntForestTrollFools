@@ -1678,7 +1678,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.3）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.4）", __DATE__, __TIME__]];
         }
     }
     
@@ -12226,7 +12226,32 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     }
 }
 
-// v39.5.3：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+// v39.5.4：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+static NSString *pkTopOverview(NSDictionary *payload) {
+    if (![payload isKindOfClass:NSDictionary.class]) return @"";
+    NSMutableArray<NSString *> *segs = [NSMutableArray array];
+    NSArray *keys = [[payload allKeys] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *k in keys) {
+        id v = payload[k];
+        NSString *tag;
+        if ([v isKindOfClass:NSDictionary.class]) {
+            tag = ((NSDictionary *)v).count ? [NSString stringWithFormat:@"字典%lu键", (unsigned long)((NSDictionary *)v).count] : @"空字典";
+        } else if ([v isKindOfClass:NSArray.class]) {
+            tag = ((NSArray *)v).count ? [NSString stringWithFormat:@"数组%lu", (unsigned long)((NSArray *)v).count] : @"空数组";
+        } else if ([v isKindOfClass:NSString.class]) {
+            NSString *sv = (NSString *)v;
+            if (sv.length > 8) sv = [[sv substringToIndex:8] stringByAppendingString:@"…"];
+            tag = [NSString stringWithFormat:@"标量\"%@\"", sv];
+        } else if (v == nil) {
+            tag = @"nil";
+        } else {
+            tag = @"标量";
+        }
+        [segs addObject:[NSString stringWithFormat:@"%@=%@", k, tag]];
+    }
+    return [segs componentsJoinedByString:@", "];
+}
+
 static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger maxDepth,
                            NSMutableArray<NSString *> *parts, NSMutableArray<NSString *> *uidParts) {
     if (!node || parts.count >= 24) return;
@@ -12286,7 +12311,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
         if (depth < maxDepth) {
             NSUInteger drilled = 0;
             for (NSString *sk in orderedKeys) {
-                if (drilled >= 12) break;
+                if (drilled >= 16) break;
                 id sv = d[sk];
                 if ([sv isKindOfClass:NSArray.class] || [sv isKindOfClass:NSDictionary.class]) {
                     NSString *childPath = path.length ? [NSString stringWithFormat:@"%@.%@", path, sk] : sk;
@@ -12304,6 +12329,8 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     NSMutableArray<NSString *> *uidParts = [NSMutableArray array];
     pkDescribeNode(@"$", payload, 0, 3, parts, uidParts);
     NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    NSString *overview = pkTopOverview(payload);
+    if (overview.length) [ordered addObject:[NSString stringWithFormat:@"顶层键: %@", overview]];
     [ordered addObjectsFromArray:uidParts];
     [ordered addObjectsFromArray:parts];
     NSString *joined = [ordered componentsJoinedByString:@"，"];
