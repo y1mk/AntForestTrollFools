@@ -1694,7 +1694,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.10）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.11）", __DATE__, __TIME__]];
         }
     }
     
@@ -7940,6 +7940,10 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
                 if (!self.enableAutoOceanTasks) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeOceanTask(taskType, taskTitle)) continue;
+            } else if ([sceneCode containsString:@"AIFISH"] || [respSceneCode containsString:@"AIFISH"] || [taskType.lowercaseString containsString:@"aifish"] || [taskType.lowercaseString containsString:@"touch_fish"]) {
+                // v39.5.11：AI摸鱼任务归属独立开关 enableAutoAIFish（此前漏挂，兜底被领奖励开关拦截，导致只开摸鱼时任务与领奖不执行）
+                if (!self.enableAutoAIFish) continue;
+                if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeAIFishTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"ANTDODO"] || [sceneCode containsString:@"DODO"]) {
                 if (!self.enableAutoDodoTasks) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeDodoTask(taskType, taskTitle, baseInfo)) continue;
