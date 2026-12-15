@@ -1678,7 +1678,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.4）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.5）", __DATE__, __TIME__]];
         }
     }
     
@@ -12156,7 +12156,8 @@ static NSArray<NSString *> *pkStrongFieldKeys(void) {
         keys = @[@"currentEnergyPvpBattleRecord", @"previousEnergyPvpBattleRecord", @"accumulativeWinProgress",
                  @"waitToReceiveRewardCount", @"waitToReceiveRecordCount", @"energyChallengeRank",
                  @"energyPvpInfo", @"userPkInfo", @"pkRanking", @"pkRankList", @"pkDatas",
-                 @"pkTaskList", @"pkTasks", @"challengeRank"];
+                 @"pkTaskList", @"pkTasks", @"challengeRank",
+                 @"energyChallengeProp", @"energyChallengeSupply", @"energyChallengeTeammateDynamic"];
     });
     return keys;
 }
@@ -12226,7 +12227,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     }
 }
 
-// v39.5.4：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+// v39.5.5：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
 static NSString *pkTopOverview(NSDictionary *payload) {
     if (![payload isKindOfClass:NSDictionary.class]) return @"";
     NSMutableArray<NSString *> *segs = [NSMutableArray array];
