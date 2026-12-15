@@ -1678,7 +1678,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.1）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.2）", __DATE__, __TIME__]];
         }
     }
     
@@ -12226,7 +12226,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     }
 }
 
-// v39.5.1：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+// v39.5.2：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
 static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger maxDepth,
                            NSMutableArray<NSString *> *parts, NSMutableArray<NSString *> *uidParts) {
     if (!node || parts.count >= 24) return;
@@ -12249,13 +12249,21 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     } else if ([node isKindOfClass:NSDictionary.class]) {
         NSDictionary *d = (NSDictionary *)node;
         if (d.count == 0) return;
-        if ([AntForestManager extractUserIdFromDictionary:d].length) {
-            [uidParts addObject:[NSString stringWithFormat:@"%@=字典(含uid)", path]];
-            return;
+        BOOL dicHasUid = [AntForestManager extractUserIdFromDictionary:d].length;
+        NSArray *subKeys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSUInteger keyShow = MIN(subKeys.count, 10);
+        NSMutableArray<NSString *> *keyLabels = [NSMutableArray array];
+        for (NSUInteger ki = 0; ki < keyShow; ki++) {
+            NSString *kk = subKeys[ki];
+            NSString *kl = kk.lowercaseString;
+            BOOL looksId = [kl containsString:@"userid"] || [kl containsString:@"uid"] || [kl isEqualToString:@"id"] || [kl hasSuffix:@"id"];
+            [keyLabels addObject:looksId ? [kk stringByAppendingString:@"*"] : kk];
         }
-        [parts addObject:[NSString stringWithFormat:@"%@=字典%lu键", path, (unsigned long)d.count]];
+        NSString *keyStr = [keyLabels componentsJoinedByString:@","];
+        if (subKeys.count > 10) keyStr = [keyStr stringByAppendingString:@"…"];
+        NSString *seg = [NSString stringWithFormat:@"%@=字典%lu键(%@)%@", path, (unsigned long)d.count, keyStr, (dicHasUid ? @"含uid" : @"")];
+        if (dicHasUid) [uidParts addObject:seg]; else [parts addObject:seg];
         if (depth < maxDepth) {
-            NSArray *subKeys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
             NSUInteger drilled = 0;
             for (NSString *sk in subKeys) {
                 if (drilled >= 12) break;
@@ -12327,7 +12335,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
         }
         static NSTimeInterval sLastPkStructLogAt = 0;
         NSTimeInterval nowStruct = [[NSDate date] timeIntervalSince1970];
-        if ((items.count > 0 || pkBigArrayCount > 0) && nowStruct - sLastPkStructLogAt >= 60.0) {
+        if (nowStruct - sLastPkStructLogAt >= 60.0) {
             sLastPkStructLogAt = nowStruct;
             [self pkDiagRecord:[self pkDescribeStructInPayload:payload] key:@"pkstruct" limit:12];
         }
@@ -12853,6 +12861,13 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                               (unsigned long)pkDiagItems.count, rkStr, dkStr]
                                key:[NSString stringWithFormat:@"rank:%@", opType]
                              limit:3];
+                static NSTimeInterval sLastRankStructAt = 0;
+                NSTimeInterval nowRankStruct = [[NSDate date] timeIntervalSince1970];
+                if (nowRankStruct - sLastRankStructAt >= 60.0) {
+                    sLastRankStructAt = nowRankStruct;
+                    NSDictionary *rankDescPayload = ([dict[@"resData"] isKindOfClass:NSDictionary.class] ? dict[@"resData"] : resData);
+                    [self pkDiagRecord:[self pkDescribeStructInPayload:rankDescPayload] key:@"rankstruct" limit:12];
+                }
             }
             if (pkLooksPk) {
                 // v5：必须传 resData 这一层。外层 dict 的键只有 ariverRpcTraceId/header/resData，
