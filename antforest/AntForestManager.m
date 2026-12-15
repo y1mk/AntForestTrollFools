@@ -19,6 +19,8 @@
 -(void)prunePkCandidates;
 -(void)schedulePkCandidateDrain;
 -(BOOL)anyScanActive;
+-(BOOL)afpShieldPaused:(NSString *)uid;
+-(BOOL)afpShieldActive:(NSString *)uid;
 -(void)drainPkCandidates;
 -(void)markFarmPageActive:(BOOL)foreground;
 -(BOOL)isFarmPageActive;
@@ -95,6 +97,8 @@ static NSMutableSet<NSString *> *todayCollectedAnimalKeys = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *lastAnimalCollectAttemptTimes = nil;
 static NSMutableSet<NSString *> *shieldReportedFriendsInRound = nil;
 static NSMutableDictionary<NSString *, NSNumber *> *sShieldedFriendsExpireMs = nil;
+// v39.5.13：分级暂停截止（口径 A：n=ceil(R/24h)，暂停 (n-1)×24h）。暂停期内完全不回访该好友。
+static NSMutableDictionary<NSString *, NSNumber *> *sShieldPauseUntilMs = nil;
 static NSMutableSet<NSString *> *sDoubleCollectCheckedUsers = nil;
 
 // ===================== PK 榜能量补收（iOS 16 补丁） =====================
@@ -112,6 +116,7 @@ static BOOL pkDrainRunning = NO;
 static NSString *pkDrainLastUid = nil;   // v39.5.6：上一轮最后回访的候选，下一轮从其后环形续取（轮转指针，避免前部回流压后部）
 static NSUInteger pkDrainRound = 0;
 static NSMutableDictionary<NSString *, NSNumber *> *pkInFlightFriendMs = nil; // v39.5.7：已发出、等待主页回包的好友 uid（毫秒时间戳），用于请求-响应一致性校验
+static long long sPkPoolEpochMs = 0;  // v39.5.13：候选池最近一次非空时刻，用于跨周一 00:00 整周清空
 
 static const NSUInteger kPkCandidateMaxPool = 100;       // v10：200→100，对齐 PK 榜真实人数，防止无关回包把池子灌爆
 static const NSUInteger kPkRankExtractMax = 100;        // v39.5.6：榜单提取条数上限（与候选池容量解耦，递归/兜底采集共用）
@@ -126,6 +131,33 @@ static const NSTimeInterval kPkNonForestYieldWindow = 45.0;    // v24：收到�
 static NSTimeInterval sNonForestPageLastActiveTime = 0;        // v24：最近一次收到非森林页（农场/庄园/海洋）回包的时间
 static NSTimeInterval sLastSelfQueryAt = 0;                    // v25：queryHomePage（本人首页）请求发出时间
 static NSUInteger sPkYieldStreak = 0;                          // v25：PK 连续让行计数，满 8 次强制放行一轮
+
+// v39.5.13 罩分级暂停（口径 A）：剩余 R=endMs-nowMs，n=ceil(R/24h)，暂停 (n-1)×24h；R<24h（n=1）不暂停。
+// 返回暂停截止毫秒时间戳；0 表示不暂停。
+static long long shieldTierPauseUntil(long long endMs, long long nowMs) {
+    long long remainMs = endMs - nowMs;
+    if (remainMs <= 0) return 0;
+    const long long kShieldDayMs = 24LL * 3600LL * 1000LL;
+    long long n = (remainMs + kShieldDayMs - 1) / kShieldDayMs;
+    if (n < 1) n = 1;
+    long long pauseMs = (n - 1) * kShieldDayMs;
+    return nowMs + pauseMs;
+}
+// v39.5.13：endTime 是否为可信的毫秒时间戳（13 位量级且未过期）
+static BOOL shieldEndTimeReliable(long long endMs, long long nowMs) {
+    return endMs > 1000000000000LL && endMs > nowMs;
+}
+// v39.5.13：本周一 00:00（本地时区）毫秒时间戳；weekday 周日=1…周六=7，周一偏移=(weekday+5)%7
+static long long pkThisWeekMondayMs(long long nowMs) {
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:nowMs / 1000.0];
+    NSCalendar *cal = [NSCalendar currentCalendar];
+    NSDateComponents *comps = [cal components:NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitWeekday fromDate:now];
+    NSInteger offset = (comps.weekday + 5) % 7;
+    comps.day -= offset;
+    comps.hour = 0; comps.minute = 0; comps.second = 0;
+    NSDate *monday = [cal dateFromComponents:comps];
+    return (long long)([monday timeIntervalSince1970] * 1000.0);
+}
 
 // v24：农场/庄园/海洋的回包处理入口调用一次，作为“用户正在这些页面”的依据
 static void noteNonForestPageActivity(void) {
@@ -1694,7 +1726,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.12）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.13）", __DATE__, __TIME__]];
         }
     }
     
@@ -1775,6 +1807,8 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
                     continue;
                 }
                 NSDictionary *entryDict = (NSDictionary *)entry;
+                // v39.5.13：罩中/分级暂停期内，蹲点球到点不秒收，保留条目待罩破后下一轮再判
+                BOOL shieldBlocked = ([self afpShieldPaused:uid] || [self afpShieldActive:uid]);
                 NSMutableDictionary *userBubbles = [NSMutableDictionary dictionaryWithCapacity:entryDict.count];
                 NSArray *bids = [entryDict.allKeys copy];
                 BOOL userMutated = NO;
@@ -1788,6 +1822,10 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
                     if (overTimeMs <= 0 || (nowMs - overTimeMs > 3600000)) {
                         userMutated = YES;
                     } else if (nowMs >= overTimeMs) {
+                        if (shieldBlocked) {
+                            if (bid.length) userBubbles[bid] = @(overTimeMs);
+                            continue;
+                        }
                         userMutated = YES;
                         if (uid.length && bid.length) {
                             [maturedList addObject:@{@"userId": uid, @"bubbleId": bid}];
@@ -1975,11 +2013,20 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
             NSArray<NSString *> *shieldKeys = [sShieldedFriendsExpireMs.allKeys copy];
             for (NSString *suid in shieldKeys) {
                 long long expMs = [sShieldedFriendsExpireMs[suid] longLongValue];
-                if (expMs > nowMs) {
+                long long pauseUntil = [sShieldPauseUntilMs[suid] longLongValue];
+                // v39.5.13：罩未过期或分级暂停未到，均跳过回访
+                if (expMs > nowMs || pauseUntil > nowMs) {
                     skipUsers[suid] = @YES;
                 } else {
                     [sShieldedFriendsExpireMs removeObjectForKey:suid];
+                    [sShieldPauseUntilMs removeObjectForKey:suid];
                 }
+            }
+        }
+        if (sShieldPauseUntilMs.count > 0) {
+            for (NSString *suid in [sShieldPauseUntilMs.allKeys copy]) {
+                long long pauseUntil = [sShieldPauseUntilMs[suid] longLongValue];
+                if (pauseUntil <= nowMs) [sShieldPauseUntilMs removeObjectForKey:suid];
             }
         }
     }
@@ -2449,6 +2496,8 @@ static const BOOL kOceanCleanFriendSeaEnabled = NO;
 
 //清理自己的海域
 -(void)cleanMyOcean{
+    // v39.5.13：清理开关兜底闸——无论上层调用路径是否漏判，清理开关关闭时一律不发自己海域清理请求
+    if (!self.enableCleanOcean) return;
     if (!isWithinTaskActiveHours()) return;
     if (!self.myUserId.length) return;
     self.lastCleanedOceanUserId = self.myUserId;
@@ -12522,6 +12571,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
             if (pkCandidateIds.count >= kPkCandidateMaxPool) break;
         }
         if (added) {
+            sPkPoolEpochMs = (long long)(pkLastHarvestTime * 1000.0);  // v39.5.13：记录池当前周世代，供跨周清空判定
             [self recordStage:[NSString stringWithFormat:@"PK榜 · 采集到 %lu 位候选好友，待回访 %lu 位", (unsigned long)added, (unsigned long)pkCandidateIds.count]];
             // v5：采到人立刻排队回访，不再等下一轮首页回包（schedule 自带 60 秒冷却与运行互斥）
             [self schedulePkCandidateDrain];
@@ -12536,6 +12586,18 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
 -(void)prunePkCandidates {
     [self ensurePkCandidateStores];
     long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+    // v39.5.13：PK 榜每周刷新，周一 00:00 后整池清空，等待重新采集下一批
+    long long mondayMs = pkThisWeekMondayMs(nowMs);
+    if (sPkPoolEpochMs < mondayMs) {
+        if (pkCandidateIds.count) {
+            [self recordStage:@"[PK诊断] 跨周：PK 候选池已整周清空，等待重新获取新榜单"];
+        }
+        [pkCandidateIds removeAllObjects];
+        [pkCandidateExpireMs removeAllObjects];
+        [pkCandidateNextVisitMs removeAllObjects];
+        [pkCandidateChecked removeAllObjects];
+        sPkPoolEpochMs = nowMs;
+    }
     NSMutableArray *expired = [NSMutableArray array];
     for (NSString *uid in pkCandidateIds) {
         long long expireMs = [pkCandidateExpireMs[uid] longLongValue];
@@ -12552,6 +12614,28 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
 
 // v39.5.8：普通扫描与 PK 回访任一在跑。回包复查/补查分支据此放行，不再要求 PK 借用普通的 isScanRunning。
 - (BOOL)anyScanActive { return self.isScanRunning || pkDrainRunning; }
+
+// v39.5.13：分级暂停截止未到 → 暂停期内完全不回访（罩可叠加、不可中途取消，无需探活）
+- (BOOL)afpShieldPaused:(NSString *)uid {
+    if (!uid.length) return NO;
+    @synchronized (self) {
+        if (!sShieldPauseUntilMs) return NO;
+        long long pauseUntil = [sShieldPauseUntilMs[uid] longLongValue];
+        long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        return pauseUntil > nowMs;
+    }
+}
+
+// v39.5.13：罩表未过期 → 罩中（旧信息仍在有效期内）
+- (BOOL)afpShieldActive:(NSString *)uid {
+    if (!uid.length) return NO;
+    @synchronized (self) {
+        if (!sShieldedFriendsExpireMs) return NO;
+        long long endMs = [sShieldedFriendsExpireMs[uid] longLongValue];
+        long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+        return endMs > nowMs;
+    }
+}
 
 // 轻量入口：节流后延时进入实际回访；可由首页回包、后台脉冲、扫描结束多处调用
 -(void)schedulePkCandidateDrain {
@@ -12629,11 +12713,19 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
         long long nextMs = [pkCandidateNextVisitMs[uid] longLongValue];
         if (nextMs > nowMs) continue;
         long long shieldExp = 0;
+        long long pauseUntil = 0;
         @synchronized (self) {
             shieldExp = [sShieldedFriendsExpireMs[uid] longLongValue];
+            pauseUntil = [sShieldPauseUntilMs[uid] longLongValue];
         }
-        if (shieldExp > nowMs) {
-            long long retryMs = shieldExp + (long long)(kPkShieldGraceAfterEnd * 1000.0);
+        // v39.5.13：分级暂停截止优先；暂停到点后若旧罩信息仍有效，再顺延罩到期+宽限；到点放行回访，由回包按最新 endTime 重算档位
+        long long retryMs = 0;
+        if (pauseUntil > nowMs) {
+            retryMs = pauseUntil;
+        } else if (shieldExp > nowMs) {
+            retryMs = shieldExp + (long long)(kPkShieldGraceAfterEnd * 1000.0);
+        }
+        if (retryMs > 0) {
             pkCandidateNextVisitMs[uid] = @(retryMs);
             shieldedCount++;
             if (!earliestRetryMs || retryMs < earliestRetryMs) earliestRetryMs = retryMs;
@@ -13563,20 +13655,36 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                                 [self recordStage:@"诊断 · 好友气泡回包：检测到保护罩，跳过该好友"];
                                 if (userId.length) {
                                     long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
-                                    long long endMs = [dic[@"endTime"] respondsToSelector:@selector(longLongValue)] ? [dic[@"endTime"] longLongValue] : 0;
-                                    if (endMs <= nowMs || endMs - nowMs > 86400000LL) {
+                                    long long rawEndMs = [dic[@"endTime"] respondsToSelector:@selector(longLongValue)] ? [dic[@"endTime"] longLongValue] : 0;
+                                    long long endMs;
+                                    long long pauseUntilMs;
+                                    if (shieldEndTimeReliable(rawEndMs, nowMs)) {
+                                        // v39.5.13：可信毫秒到期时间，长罩不再被 30 分钟兜底误伤；按口径 A 分级算暂停截止
+                                        endMs = rawEndMs;
+                                        pauseUntilMs = shieldTierPauseUntil(endMs, nowMs);
+                                    } else {
+                                        // 字段缺失/非毫秒量级/已过期：不可信，保守兜底 30 分钟，不做长暂停
                                         endMs = nowMs + 1800000LL;
+                                        pauseUntilMs = endMs;
                                     }
                                     @synchronized (self) {
                                         if (!sShieldedFriendsExpireMs) {
                                             sShieldedFriendsExpireMs = [NSMutableDictionary dictionary];
                                         }
+                                        if (!sShieldPauseUntilMs) {
+                                            sShieldPauseUntilMs = [NSMutableDictionary dictionary];
+                                        }
                                         sShieldedFriendsExpireMs[userId] = @(endMs);
+                                        if (pauseUntilMs > nowMs) {
+                                            sShieldPauseUntilMs[userId] = @(pauseUntilMs);
+                                        } else {
+                                            [sShieldPauseUntilMs removeObjectForKey:userId];
+                                        }
                                     }
-                                    // v9：撞到保护罩就把这个 PK 候选的下次回访时间直接推到“罩到期+宽限”。
-                                    // 原来这里只记了罩到期，下次回访仍按重访间隔排，等于白等一轮。
+                                    // v39.5.13：PK 候选下次回访推到分级暂停截止；不可信兜底则顺延罩到期+宽限
                                     if (userId.length && pkCandidateIds && [pkCandidateIds containsObject:userId]) {
-                                        pkCandidateNextVisitMs[userId] = @(endMs + (long long)(kPkShieldGraceAfterEnd * 1000.0));
+                                        long long pkRetry = pauseUntilMs > nowMs ? pauseUntilMs : (endMs + (long long)(kPkShieldGraceAfterEnd * 1000.0));
+                                        pkCandidateNextVisitMs[userId] = @(pkRetry);
                                     }
                                 }
                                 static dispatch_once_t onceToken;
@@ -13734,7 +13842,9 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                         NSLog(@"[AntForestPort] 能量不足: %@, 剩%@g, %@", [self friendDisplayNameForUser:bUserId], remainEnergy, bid);
                     }
                     //等待中放入字典树中（支持单好友多颗等待能量球累加存储，到点毫秒级蹲守秒收）
-                    if([[bubble objectForKey:@"collectStatus"] isEqualToString:@"WAITING"] && [overTime respondsToSelector:@selector(longLongValue)] && [overTime longLongValue] > 0 && bUserId.length && bid.length){
+                    // v39.5.13：罩中/分级暂停期内的好友不进蹲点库，避免到点误报“蹲点秒收”
+                    BOOL shieldBlocked = ([self afpShieldPaused:bUserId] || [self afpShieldActive:bUserId]);
+                    if(!shieldBlocked && [[bubble objectForKey:@"collectStatus"] isEqualToString:@"WAITING"] && [overTime respondsToSelector:@selector(longLongValue)] && [overTime longLongValue] > 0 && bUserId.length && bid.length){
                         NSMutableDictionary* fb = [[AntForestManager sharedInstance] friendsBubbles];
                         @synchronized (self) {
                             NSDictionary *existing = [fb[bUserId] isKindOfClass:NSDictionary.class] ? fb[bUserId] : nil;
@@ -13950,11 +14060,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                     for(NSDictionary *dictRank in rankArr) {
                         NSString *userId = [AntForestManager extractUserIdFromDictionary:dictRank];
                         if (!userId.length) continue;
-                        BOOL isShielded = NO;
-                        @synchronized (self) {
-                            long long shieldExp = [sShieldedFriendsExpireMs[userId] longLongValue];
-                            if (shieldExp > nowMs) isShielded = YES;
-                        }
+                        BOOL isShielded = [self afpShieldPaused:userId] || [self afpShieldActive:userId];
                         BOOL isCollectable = !isShielded && [[dictRank objectForKey:@"canCollectEnergy"] isEqualToNumber:@1];
                         BOOL isReviveable = canReviveFriendBubble(dictRank);
                         long long laterTimeMs = (!isShielded && [dictRank[@"canCollectLaterTime"] respondsToSelector:@selector(longLongValue)]) ? [dictRank[@"canCollectLaterTime"] longLongValue] : -1;
