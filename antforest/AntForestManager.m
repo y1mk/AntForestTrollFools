@@ -13764,9 +13764,18 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                 //                    [[AntForestManager sharedInstance] addLog:log];
                 //                    [[AntForestManager sharedInstance] collectBubbles:userId bubblesId:bidStr];
                 //                }
-            } else if (takeLookRunning && [respId containsString:@"af_silent_friend_"] && userId.length && [userId isEqualToString:takeLookCurrentFriendId]) {
-                // v39.5.8：兜底推进仅限归属当前普通候选的回包；PK 回访回包 uid 与普通当前候选不一致，不触发普通扫描跳位
-                [self advanceTakeLookForFriend:takeLookCurrentFriendId];
+            } else if (takeLookRunning && [respId containsString:@"af_silent_friend_"]) {
+                // v39.5.8：兜底推进仅限归属当前普通候选的回包；PK 回访回包 uid 与普通当前候选不一致，不触发普通扫描跳位。
+                // 注意：此分支在上方 userBase 条件块之外，外层 userId 已出作用域，这里用外层可见的 userBase 字典重新解析 uid。
+                NSString *fallbackUid = [AntForestManager extractUserIdFromDictionary:dictUserBase] ?:
+                                        [AntForestManager extractUserIdFromDictionary:resUserBase] ?:
+                                        [AntForestManager extractUserIdFromDictionary:dictUserEnergy] ?:
+                                        [AntForestManager extractUserIdFromDictionary:resUserEnergy] ?:
+                                        [AntForestManager extractUserIdFromDictionary:dictCombineUserBase] ?:
+                                        [AntForestManager extractUserIdFromDictionary:resCombineUserBase];
+                if (!fallbackUid.length || [fallbackUid isEqualToString:takeLookCurrentFriendId]) {
+                    [self advanceTakeLookForFriend:takeLookCurrentFriendId];
+                }
             }
             // 匹配用户名与头像（合并保留全昵称与头像URL，避免覆盖丢字段，并实时通知好友选择页刷新）
             if([dict objectForKey:@"contactsDicArray"]) {
