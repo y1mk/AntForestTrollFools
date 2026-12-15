@@ -108,9 +108,11 @@ static NSMutableDictionary<NSString *, NSNumber *> *pkCandidateNextVisitMs = nil
 static NSTimeInterval pkLastHarvestTime = 0;                                     // 最近一次采集时间
 static NSTimeInterval pkLastDrainTime = 0;                                       // 最近一次回访开始时间
 static BOOL pkDrainRunning = NO;
+static NSString *pkDrainLastUid = nil;   // v39.5.6：上一轮最后回访的候选，下一轮从其后环形续取（轮转指针，避免前部回流压后部）
 static NSUInteger pkDrainRound = 0;
 
 static const NSUInteger kPkCandidateMaxPool = 100;       // v10：200→100，对齐 PK 榜真实人数，防止无关回包把池子灌爆
+static const NSUInteger kPkRankExtractMax = 100;        // v39.5.6：榜单提取条数上限（与候选池容量解耦，递归/兜底采集共用）
 static const NSUInteger kPkDrainMaxPerRound = 8;         // v24：12→8，给好友扫描和农场/海洋让出请求配额
 static const NSTimeInterval kPkDrainGap = 1.2;           // 每位回访间隔（秒，v6：1.4→1.2）
 static const NSTimeInterval kPkDrainCooldown = 30.0;     // v24：20→30，降低 PK 回访的持续占用
@@ -152,14 +154,16 @@ static BOOL isPkRankCollectEnabled(void) {
 
 // 递归采集榜单类结构中的候选条目（v7：深度上限 3→5，仍只进入白名单容器键）
 static void pkCollectItemsFromNode(id node, NSUInteger depth, NSMutableArray<NSDictionary *> *outItems) {
-    if (!node || depth > 5 || outItems.count >= kPkCandidateMaxPool) return;
+    if (!node || depth > 5 || outItems.count >= kPkRankExtractMax) return;
     NSSet *containers = pkRankContainerKeys();
+    NSString *selfUid = [AntForestManager sharedInstance].myUserId;
     if ([node isKindOfClass:NSArray.class]) {
         for (id child in (NSArray *)node) {
-            if (outItems.count >= kPkCandidateMaxPool) return;
+            if (outItems.count >= kPkRankExtractMax) return;
             if ([child isKindOfClass:NSDictionary.class]) {
                 NSDictionary *d = (NSDictionary *)child;
-                if ([AntForestManager extractUserIdFromDictionary:d].length) [outItems addObject:d];
+                NSString *uid = [AntForestManager extractUserIdFromDictionary:d];
+                if (uid.length && !(selfUid.length && [uid isEqualToString:selfUid])) [outItems addObject:d];
                 for (NSString *key in d) {
                     if ([containers containsObject:key]) pkCollectItemsFromNode(d[key], depth + 1, outItems);
                 }
@@ -171,7 +175,8 @@ static void pkCollectItemsFromNode(id node, NSUInteger depth, NSMutableArray<NSD
     }
     if ([node isKindOfClass:NSDictionary.class]) {
         NSDictionary *d = (NSDictionary *)node;
-        if ([AntForestManager extractUserIdFromDictionary:d].length && outItems.count < kPkCandidateMaxPool) {
+        NSString *uid = [AntForestManager extractUserIdFromDictionary:d];
+        if (uid.length && !(selfUid.length && [uid isEqualToString:selfUid]) && outItems.count < kPkRankExtractMax) {
             [outItems addObject:d];
         }
         for (NSString *key in d) {
@@ -1678,7 +1683,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.5）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.6）", __DATE__, __TIME__]];
         }
     }
     
@@ -11566,6 +11571,11 @@ static BOOL oceanPlanLoggedThisRound = NO;
         [self collectMaturedWaitingBubbles];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (self.isScanRunning) {
+            if (pkDrainRunning) {
+                // v39.5.6：PK 回访借用扫描状态进行中，扫描入口不介入，也不按扫描超时误杀 PK
+                [self recordStage:@"诊断 · 收取延后：PK 回访进行中，本轮不介入扫描状态"];
+                return;
+            }
             if (self.lastScanStartTime > 0 && now - self.lastScanStartTime > 30.0) {
                 [self recordStage:@"诊断 · 检测到前一轮扫描超时挂起（>30s），自动解除死锁并重置状态"];
                 self.isScanRunning = NO;
@@ -12373,7 +12383,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                 id pkTopVal = payload[pkTopKey];
                 if (![pkTopVal isKindOfClass:NSArray.class]) continue;
                 for (id pkEl in (NSArray *)pkTopVal) {
-                    if (items.count >= kPkCandidateMaxPool) break;
+                    if (items.count >= kPkRankExtractMax) break;
                     if ([pkEl isKindOfClass:NSDictionary.class] &&
                         [AntForestManager extractUserIdFromDictionary:(NSDictionary *)pkEl].length) {
                         [items addObject:(NSDictionary *)pkEl];
@@ -12507,7 +12517,15 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     NSMutableArray<NSString *> *ready = [NSMutableArray array];
     NSUInteger shieldedCount = 0;
     long long earliestRetryMs = 0;
-    for (NSString *uid in pkCandidateIds) {
+    // v39.5.6：轮转指针——从上次回访的候选之后环形续取，避免队首回流候选反复压过队尾新人
+    NSUInteger poolCount = pkCandidateIds.count;
+    NSUInteger start = 0;
+    if (pkDrainLastUid.length && poolCount > 0) {
+        NSUInteger lastIdx = [pkCandidateIds indexOfObject:pkDrainLastUid];
+        if (lastIdx != NSNotFound) start = (lastIdx + 1) % poolCount;
+    }
+    for (NSUInteger off = 0; off < poolCount; off++) {
+        NSString *uid = pkCandidateIds[(start + off) % poolCount];
         if (!uid.length) continue;
         // v12：池子里若混进自己（旧版本残留），永远不参与 PK 回访，避免把自己的能量当好友处理
         if (self.myUserId.length && [uid isEqualToString:self.myUserId]) continue;
@@ -12545,6 +12563,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
         [batch addObject:uid];
     }
     if (!batch.count) return;
+    if (batch.count) pkDrainLastUid = [batch lastObject];
     // v6：batch 不再从 pkCandidateIds 中移除，只登记下次可回访时间，保留到 TTL 过期
     for (NSString *uid in batch) {
         pkCandidateNextVisitMs[uid] = @((long long)((now + kPkCandidateRevisitGap) * 1000.0));
@@ -12596,6 +12615,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                     [self recordStage:@"⚠️ 警告 · 服务端提示“近期操作存在异常”，已触发安全熔断暂停本轮扫描（保护账号安全）"];
                 }
                 self.isScanRunning = NO;
+                pkDrainRunning = NO;   // v39.5.6：熔断同时释放 PK 回访在途锁，避免残留挡住后续回访
                 return;
             }
             NSString *opType = [NSString stringWithFormat:@"%@", dict[@"operationType"] ?: (resData[@"operationType"] ?: (self.lastRpcOperationType ?: @""))];
