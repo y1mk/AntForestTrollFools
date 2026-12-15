@@ -1694,7 +1694,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.9）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.10）", __DATE__, __TIME__]];
         }
     }
     
@@ -8158,7 +8158,9 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
         }
         NSArray *oceanList = [data[@"antOceanTaskVOList"] isKindOfClass:NSArray.class] ? data[@"antOceanTaskVOList"] : nil;
         if (!oceanList.count) return;
-        
+        // v39.5.10：任务开关关闭时不探测、不打印清单与“全部完毕”噪音（保留上方页面活跃度标记）
+        if (!self.enableAutoOceanTasks) return;
+
         NSLog(@"\n🌊 [神奇海洋·任务探测] ══════════════ 共发现 %lu 个海洋任务 ══════════════", (unsigned long)oceanList.count);
         [self recordStage:[NSString stringWithFormat:@"神奇海洋：探测到 %lu 个任务，正在解析列表...", (unsigned long)oceanList.count]];
         // v23：逐条任务写入常规日志（仅在任务清单变化时输出一次，避免每轮刷屏），便于确认哪些任务被跳过、为什么跳过
@@ -8292,23 +8294,43 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     }
                 }
             }
-            // v39.3：对齐通用活力任务——每日执行上限 + 重试次数双熔断，做不了的海洋任务当日拉黑，避免每轮重拉反复尝试
+            // v39.5.10：对齐通用活力任务——每日执行上限 + 重试次数双熔断；带 rightsTimes 进度感知，真实推进则清零重试，避免把还在进展中的任务误拉黑
             NSInteger oceanDailyExecs = [gDailyTaskExecCounts[taskKey] integerValue];
             NSInteger oceanMaxDailyExecs = (rightsTimesLimit > 1) ? MAX(rightsTimesLimit + 1, 4) : 3;
+            // 进度感知：本轮已完成次数比上次记录推进，说明任务真实有进展，清零重试计数并更新记录
+            NSInteger prevRights = -1;
+            @synchronized(self) {
+                if (!gLastTaskRightsTimes) gLastTaskRightsTimes = [NSMutableDictionary dictionary];
+                NSNumber *prevRightsNum = gLastTaskRightsTimes[taskKey];
+                if (prevRightsNum != nil) prevRights = [prevRightsNum integerValue];
+                if (prevRightsNum == nil || rightsTimes > prevRights) {
+                    gLastTaskRightsTimes[taskKey] = @(rightsTimes);
+                }
+                if (prevRightsNum != nil && rightsTimes > prevRights) {
+                    gVitalityTaskRetryCounts[taskKey] = @0;
+                }
+            }
             NSInteger oceanRetries = [gVitalityTaskRetryCounts[taskKey] integerValue];
-            if (oceanDailyExecs >= oceanMaxDailyExecs || oceanRetries >= 2) {
+            NSInteger oceanMaxRetries = (rightsTimesLimit > 1 || canClaim) ? 3 : 2;
+            if (oceanDailyExecs >= oceanMaxDailyExecs || oceanRetries >= oceanMaxRetries) {
                 @synchronized(self) {
                     if (![gDailyFailedTasks containsObject:taskKey]) {
                         [gDailyFailedTasks addObject:taskKey];
                         saveDailyTaskCache();
                     }
                 }
+                [self recordStage:[NSString stringWithFormat:@"神奇海洋·熔断拉黑 | 标识:%@ | 状态:%@ | 标题:%@ | 重试%ld/%ld | 执行%ld/%ld | 进度%ld/%ld",
+                    taskKey, taskStatus, taskTitle, (long)oceanRetries, (long)oceanMaxRetries, (long)oceanDailyExecs, (long)oceanMaxDailyExecs, (long)rightsTimes, (long)rightsTimesLimit]];
                 continue;
             }
             if ([gDailyFailedTasks containsObject:taskKey]) {
+                [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(失败缓存) | 标识:%@ | 状态:%@ | 标题:%@ | 重试%ld | 执行%ld",
+                    taskKey, taskStatus, taskTitle, (long)oceanRetries, (long)oceanDailyExecs]];
                 continue;
             }
             if ([gDailyCompletedTasks containsObject:taskKey] && !isMultiIncomplete) {
+                [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(已完成缓存) | 标识:%@ | 状态:%@ | 标题:%@",
+                    taskKey, taskStatus, taskTitle]];
                 continue;
             }
             
@@ -8360,7 +8382,10 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                         }];
                     }
                 } else {
+                    // v39.5.10：类型不支持 RPC 的跳过原因落到面板，便于与缓存熔断区分
                     NSLog(@"🌊 [神奇海洋] 任务【%@】属于互动型/答题/连续签到/外部游戏任务，不支持直接RPC完成，已自动跳过", taskTitle);
+                    [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(类型不支持) | 标识:%@ | 状态:%@ | 标题:%@",
+                        taskKey, taskStatus, taskTitle]];
                 }
             }
         }
