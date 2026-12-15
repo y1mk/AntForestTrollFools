@@ -2639,7 +2639,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 #elif ENABLE_PROBE_LOGS
     versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.10";
+    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.11";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
