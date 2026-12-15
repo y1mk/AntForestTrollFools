@@ -18,6 +18,7 @@
 -(NSString *)pkDescribeStructInPayload:(NSDictionary *)payload;
 -(void)prunePkCandidates;
 -(void)schedulePkCandidateDrain;
+-(BOOL)anyScanActive;
 -(void)drainPkCandidates;
 -(void)markFarmPageActive:(BOOL)foreground;
 -(BOOL)isFarmPageActive;
@@ -1686,7 +1687,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.7）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.8）", __DATE__, __TIME__]];
         }
     }
     
@@ -11590,9 +11591,9 @@ static BOOL oceanPlanLoggedThisRound = NO;
         }
         [self collectMaturedWaitingBubbles];
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (self.isScanRunning) {
+        if (self.anyScanActive) {
             if (pkDrainRunning) {
-                // v39.5.6：PK 回访借用扫描状态进行中，扫描入口不介入，也不按扫描超时误杀 PK
+                // v39.5.8：PK 回访进行中，普通扫描入口不介入，也不按扫描超时误杀 PK（反向保护；查询队列仍串行）
                 [self recordStage:@"诊断 · 收取延后：PK 回访进行中，本轮不介入扫描状态"];
                 return;
             }
@@ -12143,7 +12144,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
         
         // 关键增强：适配“能量双击卡”！
         // 若成功收取好友能量，且当前好友在本轮中未执行过双击卡复查，立即在 350ms 后安排二次气泡复查，确保单轮内收满两次！
-        if (!isSelf && userId.length > 0 && !isAnimalEnergy && self.isScanRunning && self.enableAutoCollect) {
+        if (!isSelf && userId.length > 0 && !isAnimalEnergy && self.anyScanActive && self.enableAutoCollect) {
             BOOL shouldRecheck = NO;
             @synchronized (self) {
                 if (!sDoubleCollectCheckedUsers) sDoubleCollectCheckedUsers = [NSMutableSet set];
@@ -12155,7 +12156,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
             if (shouldRecheck) {
                 [self recordStage:[NSString stringWithFormat:@"诊断 · 检测到%@能量收取成功，启动能量双击卡复查...", source]];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), globalSerialQueueQuery, ^{
-                    if (self.enableAutoCollect && self.isScanRunning) {
+                    if (self.enableAutoCollect && self.anyScanActive) {
                         [[AntForestManager sharedInstance] queryFriendsBubbles:userId];
                     }
                 });
@@ -12478,6 +12479,9 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     }
 }
 
+// v39.5.8：普通扫描与 PK 回访任一在跑。回包复查/补查分支据此放行，不再要求 PK 借用普通的 isScanRunning。
+- (BOOL)anyScanActive { return self.isScanRunning || pkDrainRunning; }
+
 // 轻量入口：节流后延时进入实际回访；可由首页回包、后台脉冲、扫描结束多处调用
 -(void)schedulePkCandidateDrain {
     if (afWaterGateActive()) return;   // v30：浇水期间不排 PK 回访
@@ -12494,7 +12498,8 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
             return;
         }
     }
-    if (!self.jsBridge || pkDrainRunning || self.isScanRunning) return;
+    // v39.5.8：解除与普通扫描的互斥——普通在跑不再阻止 PK 入队；pkDrainRunning 仅防 PK 自身重入。查询队列仍串行，实际发送排队。
+    if (!self.jsBridge || pkDrainRunning) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - pkLastDrainTime < kPkDrainCooldown) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2000 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
@@ -12517,7 +12522,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
             return;
         }
     }
-    if (pkDrainRunning || self.isScanRunning) return;
+    if (pkDrainRunning) return;   // v39.5.8：仅防 PK 自身重入，不再因普通扫描在跑而退出
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - pkLastDrainTime < kPkDrainCooldown) return;
     // 安全模式（kPkCollectWhileOnRankPage = NO）下，用户仍停留在 PK 榜页面时不打扰，等其回到首页再补收
@@ -12591,8 +12596,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     }
 
     pkDrainRunning = YES;
-    self.isScanRunning = YES;   // 借用扫描状态，让好友主页回包进入正常收取分支
-    self.lastScanStartTime = now;
+    // v39.5.8：PK 回访不再借用普通的 isScanRunning / lastScanStartTime，在跑状态由 pkDrainRunning 独立表达，避免与普通扫描互相覆盖计时与状态。
     pkLastDrainTime = now;
     pkDrainRound++;
     [self recordStage:[NSString stringWithFormat:@"PK榜 · 回访 %lu 位候选（池内共 %lu 位，罩中顺延 %lu 位）", (unsigned long)batch.count, (unsigned long)pkCandidateIds.count, (unsigned long)shieldedCount]];
@@ -12609,11 +12613,9 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
             [[AntForestManager sharedInstance] queryFriendsBubbles:uid];
         });
     }
-    // 本轮结束后释放扫描锁，留足收取回包时间
+    // 本轮结束后释放 PK 在途锁；不触碰普通扫描的 isScanRunning / lastScanStartTime
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(((kPkDrainGap * batch.count) + 3.5) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         pkDrainRunning = NO;
-        if (self.isScanRunning) self.isScanRunning = NO;
-        self.lastScanStartTime = [[NSDate date] timeIntervalSince1970];
         [self recordStage:[NSString stringWithFormat:@"PK榜 · 回访结束（池内 %lu 位待重访）", (unsigned long)pkCandidateIds.count]];
     });
 }
@@ -13762,7 +13764,8 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                 //                    [[AntForestManager sharedInstance] addLog:log];
                 //                    [[AntForestManager sharedInstance] collectBubbles:userId bubblesId:bidStr];
                 //                }
-            } else if (takeLookRunning && [respId containsString:@"af_silent_friend_"]) {
+            } else if (takeLookRunning && [respId containsString:@"af_silent_friend_"] && userId.length && [userId isEqualToString:takeLookCurrentFriendId]) {
+                // v39.5.8：兜底推进仅限归属当前普通候选的回包；PK 回访回包 uid 与普通当前候选不一致，不触发普通扫描跳位
                 [self advanceTakeLookForFriend:takeLookCurrentFriendId];
             }
             // 匹配用户名与头像（合并保留全昵称与头像URL，避免覆盖丢字段，并实时通知好友选择页刷新）
@@ -13794,7 +13797,7 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                         [[AntForestManager sharedInstance] setMyUserId:userIdMy];
                         [self recordStage:@"收取 · 本人账户已识别"];
                         // 首次识别本人账户时，若开启本人收集且本轮扫描执行中，初次补查一次
-                        if (self.isScanRunning) {
+                        if (self.anyScanActive) {
                             if (self.enableSelfCollect) {
                                 dispatch_async(globalSerialQueueQuery, ^{
                                     [[AntForestManager sharedInstance] queryMyBubbles];
