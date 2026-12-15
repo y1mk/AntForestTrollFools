@@ -1678,7 +1678,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.2）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.3）", __DATE__, __TIME__]];
         }
     }
     
@@ -12226,7 +12226,7 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     }
 }
 
-// v39.5.2：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+// v39.5.3：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
 static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger maxDepth,
                            NSMutableArray<NSString *> *parts, NSMutableArray<NSString *> *uidParts) {
     if (!node || parts.count >= 24) return;
@@ -12249,23 +12249,43 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     } else if ([node isKindOfClass:NSDictionary.class]) {
         NSDictionary *d = (NSDictionary *)node;
         if (d.count == 0) return;
-        BOOL dicHasUid = [AntForestManager extractUserIdFromDictionary:d].length;
-        NSArray *subKeys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
-        NSUInteger keyShow = MIN(subKeys.count, 10);
-        NSMutableArray<NSString *> *keyLabels = [NSMutableArray array];
-        for (NSUInteger ki = 0; ki < keyShow; ki++) {
-            NSString *kk = subKeys[ki];
+        // 找出命中的取号键（顶层 userId/userID/uid/id，其次 userBaseInfo/userInfo/contact 嵌套）
+        NSString *hitKey = nil;
+        for (NSString *kk in @[ @"userId", @"userID", @"uid", @"id" ]) {
+            id vv = d[kk];
+            if ([vv isKindOfClass:NSString.class] && [(NSString *)vv length] > 0) { hitKey = kk; break; }
+            if ([vv isKindOfClass:NSNumber.class]) { hitKey = kk; break; }
+        }
+        if (!hitKey) {
+            for (NSString *sk in @[ @"userBaseInfo", @"userInfo", @"contact" ]) {
+                if ([d[sk] isKindOfClass:NSDictionary.class]) { hitKey = [NSString stringWithFormat:@"%@.<取号键>", sk]; break; }
+            }
+        }
+        BOOL dicHasUid = hitKey != nil;
+        NSArray *allKeys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *idKeys = [NSMutableArray array];
+        NSMutableArray<NSString *> *otherKeys = [NSMutableArray array];
+        for (NSString *kk in allKeys) {
             NSString *kl = kk.lowercaseString;
             BOOL looksId = [kl containsString:@"userid"] || [kl containsString:@"uid"] || [kl isEqualToString:@"id"] || [kl hasSuffix:@"id"];
+            if (looksId) [idKeys addObject:kk]; else [otherKeys addObject:kk];
+        }
+        NSArray *orderedKeys = [idKeys arrayByAddingObjectsFromArray:otherKeys];
+        NSUInteger keyShow = MIN(orderedKeys.count, 16);
+        NSMutableArray<NSString *> *keyLabels = [NSMutableArray array];
+        for (NSUInteger ki = 0; ki < keyShow; ki++) {
+            NSString *kk = orderedKeys[ki];
+            BOOL looksId = [idKeys containsObject:kk];
             [keyLabels addObject:looksId ? [kk stringByAppendingString:@"*"] : kk];
         }
         NSString *keyStr = [keyLabels componentsJoinedByString:@","];
-        if (subKeys.count > 10) keyStr = [keyStr stringByAppendingString:@"…"];
-        NSString *seg = [NSString stringWithFormat:@"%@=字典%lu键(%@)%@", path, (unsigned long)d.count, keyStr, (dicHasUid ? @"含uid" : @"")];
+        if (orderedKeys.count > 16) keyStr = [keyStr stringByAppendingString:@"…"];
+        NSString *hitTag = dicHasUid ? [NSString stringWithFormat:@"｜取号键=%@", hitKey] : @"";
+        NSString *seg = [NSString stringWithFormat:@"%@=字典%lu键(%@)%@%@", path, (unsigned long)d.count, keyStr, (dicHasUid ? @"含uid" : @""), hitTag];
         if (dicHasUid) [uidParts addObject:seg]; else [parts addObject:seg];
         if (depth < maxDepth) {
             NSUInteger drilled = 0;
-            for (NSString *sk in subKeys) {
+            for (NSString *sk in orderedKeys) {
                 if (drilled >= 12) break;
                 id sv = d[sk];
                 if ([sv isKindOfClass:NSArray.class] || [sv isKindOfClass:NSDictionary.class]) {
@@ -12282,12 +12302,12 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
     if (![payload isKindOfClass:NSDictionary.class]) return @"[PK诊断] PK结构普查：payload 非字典";
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSMutableArray<NSString *> *uidParts = [NSMutableArray array];
-    pkDescribeNode(@"$", payload, 0, 2, parts, uidParts);
+    pkDescribeNode(@"$", payload, 0, 3, parts, uidParts);
     NSMutableArray<NSString *> *ordered = [NSMutableArray array];
     [ordered addObjectsFromArray:uidParts];
     [ordered addObjectsFromArray:parts];
     NSString *joined = [ordered componentsJoinedByString:@"，"];
-    if (joined.length > 460) joined = [[joined substringToIndex:460] stringByAppendingString:@"…"];
+    if (joined.length > 700) joined = [[joined substringToIndex:700] stringByAppendingString:@"…"];
     if (!joined.length) return @"[PK诊断] PK结构普查：无可识别容器";
     return [NSString stringWithFormat:@"[PK诊断] PK结构普查：%@", joined];
 }
