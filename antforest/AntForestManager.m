@@ -1678,7 +1678,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.1）", __DATE__, __TIME__]];
         }
     }
     
@@ -12226,29 +12226,61 @@ static BOOL pkPayloadLooksLikePk(NSDictionary *resData, NSDictionary *dict, NSSt
     }
 }
 
-// v7：结构普查——把回包顶层每个容器键的类型/长度打印出来，用来判断 100 人是藏在哪个键里
+// v39.5.1：结构普查浅层递归（2 层），输出含 userId 的键路径，便于真机定位森友榜真实容器结构
+static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger maxDepth,
+                           NSMutableArray<NSString *> *parts, NSMutableArray<NSString *> *uidParts) {
+    if (!node || parts.count >= 24) return;
+    if ([node isKindOfClass:NSArray.class]) {
+        NSArray *arr = (NSArray *)node;
+        if (arr.count == 0) return;
+        BOOL hasUid = NO;
+        id firstDict = nil;
+        for (id el in arr) {
+            if ([el isKindOfClass:NSDictionary.class]) {
+                if (!firstDict) firstDict = el;
+                if ([AntForestManager extractUserIdFromDictionary:el].length) { hasUid = YES; break; }
+            }
+        }
+        NSString *seg = [NSString stringWithFormat:@"%@=数组%lu%@", path, (unsigned long)arr.count, (hasUid ? @"(含uid)" : @"")];
+        if (hasUid) [uidParts addObject:seg]; else [parts addObject:seg];
+        if (depth < maxDepth && firstDict) {
+            pkDescribeNode([path stringByAppendingString:@"[0]"], firstDict, depth + 1, maxDepth, parts, uidParts);
+        }
+    } else if ([node isKindOfClass:NSDictionary.class]) {
+        NSDictionary *d = (NSDictionary *)node;
+        if (d.count == 0) return;
+        if ([AntForestManager extractUserIdFromDictionary:d].length) {
+            [uidParts addObject:[NSString stringWithFormat:@"%@=字典(含uid)", path]];
+            return;
+        }
+        [parts addObject:[NSString stringWithFormat:@"%@=字典%lu键", path, (unsigned long)d.count]];
+        if (depth < maxDepth) {
+            NSArray *subKeys = [[d allKeys] sortedArrayUsingSelector:@selector(compare:)];
+            NSUInteger drilled = 0;
+            for (NSString *sk in subKeys) {
+                if (drilled >= 12) break;
+                id sv = d[sk];
+                if ([sv isKindOfClass:NSArray.class] || [sv isKindOfClass:NSDictionary.class]) {
+                    NSString *childPath = path.length ? [NSString stringWithFormat:@"%@.%@", path, sk] : sk;
+                    pkDescribeNode(childPath, sv, depth + 1, maxDepth, parts, uidParts);
+                    drilled++;
+                }
+            }
+        }
+    }
+}
+
 -(NSString *)pkDescribeStructInPayload:(NSDictionary *)payload {
     if (![payload isKindOfClass:NSDictionary.class]) return @"[PK诊断] PK结构普查：payload 非字典";
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSArray *keys = [[payload allKeys] sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *k in keys) {
-        id v = payload[k];
-        if ([v isKindOfClass:NSArray.class]) {
-            NSArray *arr = (NSArray *)v;
-            if (arr.count == 0) continue;
-            BOOL hasUid = NO;
-            for (id el in arr) {
-                if ([el isKindOfClass:NSDictionary.class] && [AntForestManager extractUserIdFromDictionary:el].length) { hasUid = YES; break; }
-            }
-            [parts addObject:[NSString stringWithFormat:@"%@=数组%lu%@", k, (unsigned long)arr.count, (hasUid ? @"(含uid)" : @"")]];
-        } else if ([v isKindOfClass:NSDictionary.class]) {
-            NSDictionary *d = (NSDictionary *)v;
-            if (d.count == 0) continue;
-            [parts addObject:[NSString stringWithFormat:@"%@=字典%lu", k, (unsigned long)d.count]];
-        }
-    }
-    NSString *joined = [parts componentsJoinedByString:@"，"];
+    NSMutableArray<NSString *> *uidParts = [NSMutableArray array];
+    pkDescribeNode(@"$", payload, 0, 2, parts, uidParts);
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    [ordered addObjectsFromArray:uidParts];
+    [ordered addObjectsFromArray:parts];
+    NSString *joined = [ordered componentsJoinedByString:@"，"];
     if (joined.length > 460) joined = [[joined substringToIndex:460] stringByAppendingString:@"…"];
+    if (!joined.length) return @"[PK诊断] PK结构普查：无可识别容器";
     return [NSString stringWithFormat:@"[PK诊断] PK结构普查：%@", joined];
 }
 
