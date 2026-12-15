@@ -110,6 +110,7 @@ static NSTimeInterval pkLastDrainTime = 0;                                      
 static BOOL pkDrainRunning = NO;
 static NSString *pkDrainLastUid = nil;   // v39.5.6：上一轮最后回访的候选，下一轮从其后环形续取（轮转指针，避免前部回流压后部）
 static NSUInteger pkDrainRound = 0;
+static NSMutableDictionary<NSString *, NSNumber *> *pkInFlightFriendMs = nil; // v39.5.7：已发出、等待主页回包的好友 uid（毫秒时间戳），用于请求-响应一致性校验
 
 static const NSUInteger kPkCandidateMaxPool = 100;       // v10：200→100，对齐 PK 榜真实人数，防止无关回包把池子灌爆
 static const NSUInteger kPkRankExtractMax = 100;        // v39.5.6：榜单提取条数上限（与候选池容量解耦，递归/兜底采集共用）
@@ -119,6 +120,7 @@ static const NSTimeInterval kPkDrainCooldown = 30.0;     // v24：20→30，降�
 static const NSTimeInterval kPkCandidateTTL = 6 * 3600;  // 候选有效期（秒）
 static const NSTimeInterval kPkCandidateRevisitGap = 5 * 60;   // v9：30 分钟→5 分钟，向真实好友的扫描节奏靠拢
 static const NSTimeInterval kPkShieldGraceAfterEnd = 20.0;     // v6：保护罩到期后再等多少秒才回访
+static const NSTimeInterval kPkInFlightTtl = 15.0;             // v39.5.7：在途主页请求记录保留秒数，超时自动清理
 static const NSTimeInterval kPkNonForestYieldWindow = 45.0;    // v24：收到农场/庄园/海洋回包后，PK 回访让行 45 秒
 static NSTimeInterval sNonForestPageLastActiveTime = 0;        // v24：最近一次收到非森林页（农场/庄园/海洋）回包的时间
 static NSTimeInterval sLastSelfQueryAt = 0;                    // v25：queryHomePage（本人首页）请求发出时间
@@ -1662,6 +1664,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
             takeLookWaitingForFriend = NO;
             takeLookCurrentFriendId = nil;
             selfPriorityPending = NO;
+            [self schedulePkCandidateDrain];   // v39.5.7：后台看门狗强制解锁后主动唤醒 PK 候选回访
         }
     }
 }
@@ -1683,7 +1686,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.6）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.7）", __DATE__, __TIME__]];
         }
     }
     
@@ -2013,6 +2016,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
             self.isScanRunning = NO;
             selfPriorityPending = NO;
             [self recordStage:[NSString stringWithFormat:@"本轮扫描结束：%@", reason]];
+            [self schedulePkCandidateDrain];   // v39.5.7：普通扫描结束后主动唤醒 PK 候选回访（闸门/冷却由 schedule 内部把关）
             return;
         }
         takeLookRounds++;
@@ -2031,6 +2035,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
             self.isScanRunning = NO;
             selfPriorityPending = NO;
             [self recordStage:@"本轮扫描完成"];
+            [self schedulePkCandidateDrain];   // v39.5.7：普通扫描结束后主动唤醒 PK 候选回访
         }
     });
 }
@@ -2058,6 +2063,7 @@ static inline BOOL isStrictPkOperationName(NSString *opType) {
             self.isScanRunning = NO;
             selfPriorityPending = NO;
             [self recordStage:@"本轮扫描完成"];
+            [self schedulePkCandidateDrain];   // v39.5.7：普通扫描结束后主动唤醒 PK 候选回访
             return NO;
         }
         [takeLookVisitedFriends addObject:friendId];
@@ -2321,7 +2327,21 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
 //查询能量球
 -(void)queryFriendsBubbles:(NSString*)friendId {
     [[AntForestManager sharedLock] lock];
-    
+
+    if (friendId.length) {
+        @synchronized (self) {
+            if (!pkInFlightFriendMs) pkInFlightFriendMs = [NSMutableDictionary dictionary];
+            long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+            NSMutableArray *exp = [NSMutableArray array];
+            for (NSString *k in pkInFlightFriendMs) {
+                long long v = [pkInFlightFriendMs[k] longLongValue];
+                if (v <= 0 || (nowMs - v) > (long long)(kPkInFlightTtl * 1000.0)) [exp addObject:k];
+            }
+            if (exp.count) [pkInFlightFriendMs removeObjectsForKeys:exp];
+            pkInFlightFriendMs[friendId] = @(nowMs);
+        }
+    }
+
     NSString *version = @"20241025";
     NSString *timeStamp = [NSString stringWithFormat:@"%ld",(long)[[NSDate  date] timeIntervalSince1970]*1000];
     NSString *randNum=[AntForestManager getNumberRandom:15];
@@ -11888,6 +11908,7 @@ static BOOL oceanPlanLoggedThisRound = NO;
                 takeLookCurrentFriendId = nil;
                 selfPriorityPending = NO;
                 [self recordStage:@"诊断 · 本轮扫描达到 35 秒安全超时释放锁"];
+                [self schedulePkCandidateDrain];   // v39.5.7：扫描超时释放后主动唤醒 PK 候选回访
             }
         });
         self.failedTimes++;
@@ -13410,7 +13431,22 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
                     [self recordStage:[NSString stringWithFormat:@"诊断 · 本人优先窗口兜底（uid:%@，myUid:%@，isFriendPage=%d）",
                                    userId, myUid.length ? myUid : @"空", (int)isFriendPage]];
                 }
-                
+
+                // v39.5.7：在途请求-响应一致性校验。非本人主页回包、且在途集合非空时，报文 uid 必须命中在途集合；
+                // 否则视为陈旧/错配回包，降级不收，避免把别位好友的气泡记到当前处理流程。在途集合为空（冷启动/回包先于记录）时放行。
+                // 浇水链路（water_ 前缀）走独立请求，不进在途集合，直接放行。
+                BOOL waterResp = [respId containsString:@"water_"];
+                BOOL staleFriend = NO;
+                @synchronized (self) {
+                    if (!waterResp && !mine && userId.length && pkInFlightFriendMs.count > 0 && !pkInFlightFriendMs[userId]) {
+                        staleFriend = YES;
+                    }
+                }
+                if (staleFriend) {
+                    [self pkDiagRecord:[NSString stringWithFormat:@"[PK诊断] 主页回包 uid 不在在途请求集合（uid:%@），疑似错配/陈旧回包，跳过收取", userId] key:@"stalefriend" limit:4];
+                    return;
+                }
+
                 if (self.enableAutoRevive && !mine && userId.length) {
                     NSDictionary *userInfo = [dict[@"userBaseInfo"] isKindOfClass:NSDictionary.class] ? dict[@"userBaseInfo"] : nil;
                     NSDictionary *userEnergy = [dict[@"userEnergy"] isKindOfClass:NSDictionary.class] ? dict[@"userEnergy"] : nil;
