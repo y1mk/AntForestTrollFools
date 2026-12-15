@@ -3246,10 +3246,10 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
 }
 
 - (NSString *)effectiveUrlForSceneCode:(NSString *)sceneCode {
-    if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"ANTOCEAN"] || [sceneCode containsString:@"OCEAN"]) {
+    if ([sceneCode containsString:@"ANTOCEAN"] || [sceneCode containsString:@"OCEAN"]) {
         return self.oceanH5Url ?: @"https://2021003115672468.h5app.alipay.com/www/index.html?source=ANT_FOREST&showTaskPanel=yes";
     }
-    if ([sceneCode containsString:@"AIFISH"] || [sceneCode containsString:@"ANTAIFISH"]) {
+    if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"AIFISH"] || [sceneCode containsString:@"ANTAIFISH"]) {
         return self.aiFishH5Url ?: @"https://render.alipay.com/p/yuyan/180020010001290531/index.html?caprMode=sync&source=ANT_OCEAN";
     }
     if ([sceneCode containsString:@"ANTDODO"] || [sceneCode containsString:@"DODO"]) {
@@ -3685,10 +3685,8 @@ static NSString *sOceanQuizCompletedDate = nil;
     NSString *argOceanHome = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"alipay.antocean.ocean.h5.queryHomePage\",\"showError\":false,\"showLoading\":false,\"requestData\":[{\"source\":\"ANT_FOREST\",\"uniqueId\":\"%@\",\"version\":\"20241203\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", uniqueIdHome, timeStamp, randHome];
     [bridge _doFlushMessageQueue:argOceanHome url:urlOcean];
     
-    // 4. ANTAIFISH_RESCUE_AND_RESTORE (海洋救助动物任务，如逛一逛惊喜市集等，补充 OpenGreen 任务网关)
-    NSString *argOceanRescue = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTAIFISH_RESCUE_AND_RESTORE\",\"source\":\"ANT_OCEAN\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
-    [bridge _doFlushMessageQueue:argOceanRescue url:urlOcean];
-    
+    // 4. ANTAIFISH_RESCUE_AND_RESTORE 已归属「AI摸鱼·自动连摸与救鱼」，由摸鱼入口拉取，海洋入口不再重复请求
+
     // 5. 神奇海洋每日自动答题（错峰 1.2s 触发，避免与前 4 个同毫秒 RPC 并发拥堵）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [self triggerOceanDailyQuizWithForce:force];
@@ -4022,9 +4020,11 @@ static NSString *sLastQueriedSceneCode = nil;
     NSString *argFish1 = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTAIFISH\",\"source\":\"ANTAIFISH\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
     [self safeFlushBridge:bridge message:argFish1 url:urlAIFish];
     
-    // 2. ANTAIFISH_RESCUE_AND_RESTORE (去除涂鸦/救助小鱼任务，支持森林首页后台直接拉取)
-    NSString *argFishRescue = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTAIFISH_RESCUE_AND_RESTORE\",\"source\":\"ANTAIFISH\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
-    [self safeFlushBridge:bridge message:argFishRescue url:urlAIFish];
+    // 2. ANTAIFISH_RESCUE_AND_RESTORE (去除涂鸦/救助小鱼任务，归「自动连摸与救鱼」开关；仅在 Touch 开关开启时拉取)
+    if (self.enableAutoAIFishTouch) {
+        NSString *argFishRescue = [NSString stringWithFormat:@"[{\"handlerName\":\"rpc\",\"data\":{\"operationType\":\"com.alipay.antieptask.listTaskopengreen\",\"showError\":false,\"showLoading\":false,\"headers\":{\"source\":\"chInfo_ch_appcenter__chsub_9patch\",\"ags-source\":\"chInfo_ch_appcenter__chsub_9patch\"},\"requestData\":[{\"sceneCode\":\"ANTAIFISH_RESCUE_AND_RESTORE\",\"source\":\"ANTAIFISH\",\"requestType\":\"RPC\"}],\"getResponse\":true},\"callbackId\":\"rpc_%@.%@\"}]", timeStamp, [AntForestManager getNumberRandom:15]];
+        [self safeFlushBridge:bridge message:argFishRescue url:urlAIFish];
+    }
     
     // 3. 首页后台自动摸鱼状态查询（alipay.antaifish.h5.homepage，有次数将在回包中自动调用 touchfish 摸鱼领能量 + 救鱼 + 收被赞能量）
     static NSTimeInterval sLastAIFishHomepageQuery = 0;
@@ -5361,8 +5361,8 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     BOOL isMonopolyScene = [scene containsString:@"MONOPOLY"] || [scene containsString:@"HSDWY"];
     BOOL isLotteryScene = [scene containsString:@"DRAW"] || [scene containsString:@"LOTTERY"];
     BOOL isRescueScene = [scene containsString:@"RESCUE"];
-    BOOL isOceanScene = [scene containsString:@"OCEAN"] || isRescueScene;
-    BOOL isAIFishScene = [scene containsString:@"AIFISH"] && !isRescueScene;
+    BOOL isOceanScene = [scene containsString:@"OCEAN"];
+    BOOL isAIFishScene = [scene containsString:@"AIFISH"] || isRescueScene;
     BOOL isDodoScene = [scene containsString:@"ANTDODO"] || [scene containsString:@"DODO"];
     BOOL isOpenGreenScene = isFarmScene || isLotteryScene || isMonopolyScene || isOceanScene || isAIFishScene || isDodoScene;
     PSDJsBridge *bridge = nil;
@@ -5622,8 +5622,8 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     BOOL isMonopolyScene = [scene containsString:@"MONOPOLY"] || [scene containsString:@"HSDWY"];
     BOOL isLotteryScene = [scene containsString:@"DRAW"] || [scene containsString:@"LOTTERY"];
     BOOL isRescueScene = [scene containsString:@"RESCUE"];
-    BOOL isOceanScene = [scene containsString:@"OCEAN"] || isRescueScene;
-    BOOL isAIFishScene = [scene containsString:@"AIFISH"] && !isRescueScene;
+    BOOL isOceanScene = [scene containsString:@"OCEAN"];
+    BOOL isAIFishScene = [scene containsString:@"AIFISH"] || isRescueScene;
     BOOL isDodoScene = [scene containsString:@"ANTDODO"] || [scene containsString:@"DODO"];
     BOOL isOpenGreenScene = isLotteryScene || isMonopolyScene || isOceanScene || isAIFishScene || isDodoScene;
     PSDJsBridge *bridge = nil;
@@ -5712,8 +5712,8 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     BOOL isMonopolyScene = [scene containsString:@"MONOPOLY"] || [scene containsString:@"HSDWY"];
     BOOL isLotteryScene = [scene containsString:@"DRAW"] || [scene containsString:@"LOTTERY"];
     BOOL isRescueScene = [scene containsString:@"RESCUE"];
-    BOOL isOceanScene = [scene containsString:@"OCEAN"] || isRescueScene;
-    BOOL isAIFishScene = [scene containsString:@"AIFISH"] && !isRescueScene;
+    BOOL isOceanScene = [scene containsString:@"OCEAN"];
+    BOOL isAIFishScene = [scene containsString:@"AIFISH"] || isRescueScene;
     BOOL isDodoScene = [scene containsString:@"ANTDODO"] || [scene containsString:@"DODO"];
     BOOL isOpenGreenScene = isLotteryScene || isMonopolyScene || isOceanScene || isAIFishScene || isDodoScene;
     PSDJsBridge *bridge = nil;
@@ -6114,8 +6114,8 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             BOOL isFarmScene = [itemPrefix isEqualToString:@"芭芭农场"] || [sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"];
             BOOL isMonopolyScene = [sceneCode containsString:@"MONOPOLY"] || [sceneCode containsString:@"HSDWY"];
             BOOL isLotteryScene = [sceneCode containsString:@"NORMAL_DRAW"] || [sceneCode containsString:@"ACTIVITY_DRAW"] || [sceneCode containsString:@"DRAW"] || [sceneCode containsString:@"LOTTERY"];
-            BOOL isAIFishScene = [itemPrefix isEqualToString:@"AI摸鱼"] || [sceneCode containsString:@"AIFISH"];
-            BOOL isOceanScene = !isAIFishScene && ([itemPrefix isEqualToString:@"神奇海洋"] || [sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]);
+            BOOL isAIFishScene = [itemPrefix isEqualToString:@"AI摸鱼"] || [sceneCode containsString:@"AIFISH"] || [sceneCode containsString:@"RESCUE"];
+            BOOL isOceanScene = !isAIFishScene && ([itemPrefix isEqualToString:@"神奇海洋"] || [sceneCode containsString:@"OCEAN"]);
             BOOL isDodoScene = [itemPrefix isEqualToString:@"神奇物种"] || [sceneCode containsString:@"ANTDODO"] || [sceneCode containsString:@"DODO"];
             BOOL isLeyuanScene = [itemPrefix isEqualToString:@"绿洲乐园"] || [sceneCode containsString:@"LEYUAN"];
             if (isAIFishScene) {
@@ -6137,7 +6137,7 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
                 bridge = self.jsBridge;
             }
             if (!bridge) {
-                NSString *modTag = isMonopolyScene ? @"新版保护地" : (isLotteryScene ? @"森林寻宝" : (isLeyuanScene ? @"绿洲乐园" : (isOceanScene ? @"神奇海洋" : (isFarmScene ? @"芭芭农场" : (isDodoScene ? @"神奇物种" : ([sceneCode containsString:@"AIFISH"] ? @"AI摸鱼" : @"领奖励"))))));
+                NSString *modTag = isMonopolyScene ? @"新版保护地" : (isLotteryScene ? @"森林寻宝" : (isLeyuanScene ? @"绿洲乐园" : (isOceanScene ? @"神奇海洋" : (isFarmScene ? @"芭芭农场" : (isDodoScene ? @"神奇物种" : ([sceneCode containsString:@"AIFISH"] || [sceneCode containsString:@"RESCUE"] ? @"AI摸鱼" : @"领奖励"))))));
                 [self recordStage:[NSString stringWithFormat:@"%@：当前未处于对应界面，跳过本任务调度", modTag]];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self executeNextVitalityTask];
@@ -6264,9 +6264,9 @@ static void silentlyPrefetchTaskUrl(NSString *jumpUrl) {
             }
             
             NSString *scenePrefix = itemPrefix ?: @"领奖励";
-            if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
+            if ([sceneCode containsString:@"OCEAN"]) {
                 scenePrefix = @"神奇海洋";
-            } else if ([sceneCode containsString:@"AIFISH"]) {
+            } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"AIFISH"]) {
                 scenePrefix = @"AI摸鱼";
             } else if (isLeyuanScene) {
                 scenePrefix = @"绿洲乐园";
@@ -7302,7 +7302,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                         saveDailyTaskCache();
                     }
                     if (shouldLogClaimSuccess) {
-                        NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
+                        NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : ([resolvedKey containsString:@"acc_task"] ? @"阶梯大奖" : @"领奖励")))));
                         if (isRightsSuccess) {
                             NSDictionary *tcVO = [data[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? data[@"taskConfigResultVO"] : ([args[@"taskConfigResultVO"] isKindOfClass:NSDictionary.class] ? args[@"taskConfigResultVO"] : nil);
                             NSString *awardType = tcVO[@"awardType"] ?: @"";
@@ -7403,7 +7403,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 // 旧版 antiep RPC 对导流/浏览/淘宝类任务不支持直接调用属于正常回包，已被 OpenGreen 覆盖，严禁误将任务加入失败黑名单
                 return;
             }
-            NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : @"领奖励"))));
+            NSString *moduleTag = ([resolvedKey containsString:@"FARM"] || [resolvedKey containsString:@"ORCHARD"]) ? @"芭芭农场" : (([resolvedKey containsString:@"DRAW"] || [resolvedKey containsString:@"LOTTERY"]) ? @"森林寻宝" : (([resolvedKey containsString:@"MONOPOLY"] || [resolvedKey containsString:@"HSDWY"]) ? @"新版保护地" : (([resolvedKey containsString:@"OCEAN"]) ? @"神奇海洋" : ([resolvedKey containsString:@"RESCUE"] || [resolvedKey containsString:@"AIFISH"] ? @"AI摸鱼" : @"领奖励"))));
             BOOL alreadyFailed = NO;
             if (resolvedKey.length) {
                 @synchronized(self) {
@@ -7907,11 +7907,11 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     }
                 }
                 NSString *moduleTag = @"森林寻宝/任务中心";
-                if ([sceneCode containsString:@"OCEAN"] || [sceneCode containsString:@"RESCUE"]) {
+                if ([sceneCode containsString:@"OCEAN"]) {
                     moduleTag = @"神奇海洋";
                 } else if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
                     moduleTag = @"芭芭农场";
-                } else if ([sceneCode containsString:@"AIFISH"]) {
+                } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"AIFISH"]) {
                     moduleTag = @"AI摸鱼";
                 } else if ([sceneCode containsString:@"ANTDODO"] || [sceneCode containsString:@"DODO"]) {
                     moduleTag = @"神奇物种";
@@ -7937,8 +7937,12 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 if (!self.enableAutoFarmTasks || !(self.farmBridge || self.jsBridge) || (!afpFarmBridgeReady && ![self isFarmPageActive])) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeFarmTask(taskType, taskTitle)) continue;
-            } else if ([sceneCode containsString:@"RESCUE"] || [sceneCode containsString:@"OCEAN"]) {
+            } else if ([sceneCode containsString:@"OCEAN"]) {
                 if (!self.enableAutoOceanTasks) continue;
+                if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeOceanTask(taskType, taskTitle)) continue;
+            } else if ([sceneCode containsString:@"RESCUE"]) {
+                // v39.5.11：去涂鸦/救助小鱼（ANTAIFISH_RESCUE_AND_RESTORE）归「AI摸鱼·自动连摸与救鱼」开关 enableAutoAIFishTouch；安全判定沿用海洋表，保留导流/答题/捡垃圾等排除
+                if (!self.enableAutoAIFishTouch) continue;
                 if (!hasPendingAward && ![taskStatus isEqualToString:@"FINISHED"] && ![taskStatus isEqualToString:@"CAN_RECEIVE"] && !isSafeOceanTask(taskType, taskTitle)) continue;
             } else if ([sceneCode containsString:@"AIFISH"] || [respSceneCode containsString:@"AIFISH"] || [taskType.lowercaseString containsString:@"aifish"] || [taskType.lowercaseString containsString:@"touch_fish"]) {
                 // v39.5.11：AI摸鱼任务归属独立开关 enableAutoAIFish（此前漏挂，兜底被领奖励开关拦截，导致只开摸鱼时任务与领奖不执行）
@@ -8110,9 +8114,9 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
         if (shouldStartLoop) {
             NSString *targetScene = newlyParsedTasks.firstObject[@"sceneCode"] ?: (accTasks.firstObject[@"sceneCode"] ?: respSceneCode);
             NSString *planningPrefix = @"领奖励与森林寻宝";
-            if ([targetScene containsString:@"RESCUE"] || [targetScene containsString:@"OCEAN"]) {
+            if ([targetScene containsString:@"OCEAN"]) {
                 planningPrefix = @"神奇海洋";
-            } else if ([targetScene containsString:@"AIFISH"]) {
+            } else if ([targetScene containsString:@"RESCUE"] || [targetScene containsString:@"AIFISH"]) {
                 planningPrefix = @"AI摸鱼";
             } else if ([targetScene containsString:@"FARM"] || [targetScene containsString:@"ORCHARD"]) {
                 planningPrefix = @"芭芭农场";
