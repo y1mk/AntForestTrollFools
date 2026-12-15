@@ -147,6 +147,22 @@ static long long shieldTierPauseUntil(long long endMs, long long nowMs) {
 static BOOL shieldEndTimeReliable(long long endMs, long long nowMs) {
     return endMs > 1000000000000LL && endMs > nowMs;
 }
+
+// v39.5.14：按 sceneCode/taskType/前缀判定任务所属场景中文名，供日志分场景打标签；认不出回落“领奖励”
+static NSString *afpTaskSceneTag(NSString *sceneCode, NSString *taskType, NSString *itemPrefix) {
+    NSString *sc = [sceneCode isKindOfClass:NSString.class] ? sceneCode : @"";
+    NSString *tp = [taskType isKindOfClass:NSString.class] ? taskType : @"";
+    if ([sc containsString:@"OCEAN"]) return @"神奇海洋";
+    if ([sc containsString:@"RESCUE"] || [sc containsString:@"AIFISH"]) return @"AI摸鱼";
+    if ([sc containsString:@"ANTDODO"] || [sc containsString:@"DODO"]) return @"神奇物种";
+    if ([sc containsString:@"LEYUAN"]) return @"绿洲乐园";
+    if ([sc containsString:@"FARM"] || [sc containsString:@"ORCHARD"] || [sc containsString:@"BABA_"] || [sc isEqualToString:@"10021"] || [sc isEqualToString:@"3646"]) return @"芭芭农场";
+    if ([sc containsString:@"MONOPOLY"] || [sc containsString:@"HSDWY"]) return @"新版保护地";
+    if ([sc containsString:@"DRAW"] || [sc containsString:@"LOTTERY"]) return @"森林寻宝";
+    if ([tp hasPrefix:@"acc_task_energy_"]) return @"阶梯大奖";
+    if ([itemPrefix isKindOfClass:NSString.class] && itemPrefix.length) return itemPrefix;
+    return @"领奖励";
+}
 // v39.5.13：本周一 00:00（本地时区）毫秒时间戳；weekday 周日=1…周六=7，周一偏移=(weekday+5)%7
 static long long pkThisWeekMondayMs(long long nowMs) {
     NSDate *now = [NSDate dateWithTimeIntervalSince1970:nowMs / 1000.0];
@@ -1373,6 +1389,7 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     deferredRankedFriendIds = nil;
     [self recordStage:[NSString stringWithFormat:@"本人优先完成，开始好友扫描（%@）", reason]];
     for (NSString *friendId in friendIds) {
+        if ([self afpShieldPaused:friendId]) continue;  // v39.5.14：分级暂停期不排队回访
         dispatch_async(globalSerialQueueQuery, ^{
             [self queryFriendsBubbles:friendId];
         });
@@ -1726,7 +1743,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.13）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.14）", __DATE__, __TIME__]];
         }
     }
     
@@ -2382,6 +2399,12 @@ static NSTimeInterval lastMyBubblesQueryTime = 0;
 //查询能量球
 -(void)queryFriendsBubbles:(NSString*)friendId {
     [[AntForestManager sharedLock] lock];
+
+    // v39.5.14：分级暂停期内不发主页回访（本体兜底闸，所有发起入口统一拦截）
+    if (friendId.length && [self afpShieldPaused:friendId]) {
+        [[AntForestManager sharedLock] unlock];
+        return;
+    }
 
     if (friendId.length) {
         @synchronized (self) {
@@ -7829,7 +7852,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     leyuanDoneCount++;
                 }
 
-                [self recordStage:[NSString stringWithFormat:@"领奖励·跳过(已完成缓存) | 标识:%@ | 状态:%@ | 标题:%@", taskKey, taskStatus, taskTitle]];
+                [self recordStage:[NSString stringWithFormat:@"%@·跳过(已完成缓存) | 标识:%@ | 状态:%@ | 标题:%@", afpTaskSceneTag(sceneCode, taskType, nil), taskKey, taskStatus, taskTitle]];
                 continue;
             }
             
@@ -7839,7 +7862,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     leyuanSkippedCount++;
                 }
 
-                [self recordStage:[NSString stringWithFormat:@"领奖励·跳过(失败缓存) | 标识:%@ | 状态:%@ | 标题:%@", taskKey, taskStatus, taskTitle]];
+                [self recordStage:[NSString stringWithFormat:@"%@·跳过(失败缓存) | 标识:%@ | 状态:%@ | 标题:%@", afpTaskSceneTag(sceneCode, taskType, nil), taskKey, taskStatus, taskTitle]];
                 continue;
             }
 
@@ -13476,11 +13499,15 @@ static void pkDescribeNode(NSString *path, id node, NSUInteger depth, NSUInteger
             NSString *takeLookFriendId = [resData[@"friendId"] isKindOfClass:NSString.class] ? resData[@"friendId"] : ([dict[@"friendId"] isKindOfClass:NSString.class] ? dict[@"friendId"] : nil);
             if(takeLookRunning && takeLookFriendId.length) {
                 NSString *friendId = takeLookFriendId;
-                if (![self consumeTakeLookFriend:friendId]) return;
-                //继续查这个人的能量球
-                dispatch_async(globalSerialQueueQuery, ^{
-                    [[AntForestManager sharedInstance] queryFriendsBubbles:friendId];
-                });
+                // v39.5.14：分级暂停期不接力回访主页，也不消费去重标记
+                if (![self afpShieldPaused:friendId]) {
+                    if ([self consumeTakeLookFriend:friendId]) {
+                        //继续查这个人的能量球
+                        dispatch_async(globalSerialQueueQuery, ^{
+                            [[AntForestManager sharedInstance] queryFriendsBubbles:friendId];
+                        });
+                    }
+                }
             }
             // 匹配查询好的返回的所有能量球（兼容 userBaseInfo、userEnergy、loginUserBaseInfo 与 combineHandlerVOMap，排除 collectEnergy 结算回包）
             id bubblesList = dict[@"bubbles"] ?: resData[@"bubbles"];
