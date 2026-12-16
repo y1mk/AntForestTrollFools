@@ -15,6 +15,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// v39.5.15：功能成败结构化记录结果口径
+typedef NS_ENUM(NSInteger, AFPFeatureOutcome) {
+    AFPFeatureOutcomeSuccess = 0, // 服务端回执确认成功
+    AFPFeatureOutcomeFail,        // 回执明确失败/未落地
+    AFPFeatureOutcomeSkip,        // 跳过：已完成缓存/缺素材/达上限/类型不支持/无需动作
+    AFPFeatureOutcomeAsync,        // 已受理，异步等待后续回执
+};
+
 @interface AntForestManager : NSObject <WKNavigationDelegate>
 
 +(AntForestManager *)sharedInstance;
@@ -193,6 +201,11 @@ NS_ASSUME_NONNULL_BEGIN
 -(void)clearProbeLogs;
 -(void)clearDailyTaskCache:(BOOL)includeCompleted; // 手动清除今日任务缓存；includeCompleted=YES 时一并清空已完成记录
 @property (nonatomic, readonly) NSArray<NSString *> *probeRecords;
+
+// v39.5.15：功能成败结构化记录（仅内存、跨天清零；打点只在现有结果分支末尾追加，不改判定/缓存/重试）
+-(void)afpRecordFeature:(NSString *)module outcome:(AFPFeatureOutcome)outcome detail:(nullable NSString *)detail;
+-(NSDictionary<NSString *, NSDictionary *> *)afpFeatureStatsSummary;
+-(void)afpClearFeatureStats;
 
 // 任务中心：自动签到与领奖励
 -(void)queryVitalityTaskList;
