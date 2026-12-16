@@ -2639,7 +2639,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 #elif ENABLE_PROBE_LOGS
     versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.14";
+    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.15";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
@@ -2869,6 +2869,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [manager.logRecord removeAllObjects];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
+        [manager afpClearFeatureStats];
         [self refresh];
     }]];
     
@@ -2877,6 +2878,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [manager.logRecord removeAllObjects];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"logRecord"];
         [manager clearProbeLogs];
+        [manager afpClearFeatureStats];
         manager.todayCollectedEnergy = 0;
         manager.totalCollectedEnergy = 0;
         [[NSUserDefaults standardUserDefaults] setInteger:0 forKey:@"todayCollectedEnergy"];
@@ -2906,6 +2908,11 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     NSString *header = [NSString stringWithFormat:@"AntForestPort-Ocean 收取日志\n导出时间：%@\n配置：自动收取=%@，收取自己=%@，自动能量雨=%@，赚能量（打地鼠玩法）=%@，神奇海洋清理=%@，神奇海洋任务=%@，领奖励与森林寻宝=%@，AI摸鱼=%@，连摸救鱼=%@，神奇物种任务=%@，芭芭农场做任务集肥料=%@，蚂蚁庄园=%@，新版保护地（大富翁）=%@，光盘与绿色打卡=%@，自动复活好友过期能量=%@，后台循环=%@，循环间隔=%ld 秒，定时收取=%@，打开蚂蚁森林自动浇水=%@，定时自动浇水=%@（%ld g，%lu 位好友），步数模拟=%@\n统计：今日=%ld g，累计=%ld g，日志条目=%lu\n\n",
                       getCurrentDateTimeString(), manager.enableAutoCollect ? @"开" : @"关", manager.enableSelfCollect ? @"开" : @"关", manager.enableAutoRain ? @"开" : @"关", manager.enableAutoEarn ? @"开" : @"关", manager.enableCleanOcean ? @"开" : @"关", manager.enableAutoOceanTasks ? @"开" : @"关", rewardDesc, manager.enableAutoAIFish ? @"开" : @"关", manager.enableAutoAIFishTouch ? @"开" : @"关", manager.enableAutoDodoTasks ? @"开" : @"关", manager.enableAutoFarmTasks ? @"开" : @"关", manager.enableAutoManor ? @"开" : @"关", manager.enableAutoPatrolNew ? @"开" : @"关", manager.enableAutoEcoLife ? @"开" : @"关", manager.enableAutoRevive ? @"开" : @"关", manager.enableBackgroundLoop ? @"开" : @"关", (long)manager.collectInterval, manager.enableScheduledCollect ? @"开" : @"关", manager.enableWaterOnLaunch ? @"开" : @"关", manager.enableAutoWater ? @"开" : @"关", (long)manager.waterGrams, (unsigned long)manager.waterFriendIds.count, AFStepSimulator.shared.enabled ? @"开" : @"关", (long)manager.todayCollectedEnergy, (long)manager.totalCollectedEnergy, (unsigned long)records.count];
     NSMutableString *fullOutput = [NSMutableString stringWithString:header];
+    NSArray<NSString *> *summaryLines = self.afpFeatureSummaryLines;
+    if (summaryLines.count) {
+        [fullOutput appendString:[summaryLines componentsJoinedByString:@"\n"]];
+        [fullOutput appendString:@"\n\n"];
+    }
     if (records.count) {
         [fullOutput appendString:[records componentsJoinedByString:@"\n\n"]];
     } else {
@@ -2925,8 +2932,26 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     });
 }
 
+- (NSArray<NSString *> *)afpFeatureSummaryLines {
+    NSDictionary<NSString *, NSDictionary *> *stats = [AntForestManager sharedInstance].afpFeatureStatsSummary ?: @{};
+    if (stats.count == 0) return @[];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:@"📊 功能成败汇总（今日）"];
+    NSArray<NSString *> *modules = [stats.allKeys sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *module in modules) {
+        NSDictionary *e = stats[module];
+        NSInteger s = [e[@"success"] integerValue];
+        NSInteger f = [e[@"fail"] integerValue];
+        NSInteger k = [e[@"skip"] integerValue];
+        NSString *last = [e[@"lastDetail"] isKindOfClass:NSString.class] ? e[@"lastDetail"] : @"";
+        NSString *line = [NSString stringWithFormat:@"%@  ✅%ld · ❌%ld · ⏭%ld%@", module, (long)s, (long)f, (long)k, last.length ? [NSString stringWithFormat:@" ｜ 最近：%@", last] : @""];
+        [lines addObject:line];
+    }
+    return lines;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return ((AntForestManager *)[AntForestManager sharedInstance]).logRecord.count;
+    return self.afpFeatureSummaryLines.count + ((AntForestManager *)[AntForestManager sharedInstance]).logRecord.count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2962,8 +2987,21 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         icon = [cell.contentView viewWithTag:1];
         label = [cell.contentView viewWithTag:2];
     }
-    NSArray *logs = ((AntForestManager *)[AntForestManager sharedInstance]).logRecord;
-    label.text = logs[logs.count - indexPath.row - 1];
+    NSArray<NSString *> *summary = self.afpFeatureSummaryLines;
+    BOOL isSummary = indexPath.row < summary.count;
+    if (isSummary) {
+        label.text = summary[indexPath.row];
+        label.font = (indexPath.row == 0) ? [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold] : [UIFont systemFontOfSize:14];
+        icon.image = [UIImage systemImageNamed:@"chart.bar.fill"];
+        icon.tintColor = [UIColor systemGrayColor];
+    } else {
+        NSArray *logs = ((AntForestManager *)[AntForestManager sharedInstance]).logRecord;
+        NSUInteger logRow = indexPath.row - summary.count;
+        label.text = logs[logs.count - logRow - 1];
+        label.font = [UIFont systemFontOfSize:14];
+        icon.image = [UIImage systemImageNamed:@"checkmark.circle.fill"];
+        icon.tintColor = [UIColor colorWithRed:0.07 green:0.31 blue:0.18 alpha:1.0];
+    }
     cell.backgroundColor = [UIColor clearColor];
     return cell;
 }
