@@ -1425,6 +1425,69 @@ static NSTimeInterval sReviveRobFlagScanActiveAt = 0;
     if (self.logRecord) [self addLog:[NSString stringWithFormat:@"%@\n%@", getCurrentDateTimeString(), cleanStage]];
 }
 
+// ===== v39.5.15：功能成败结构化记录（仅内存、跨天清零；只计数与最近明细，不改判定/缓存/重试，异常不影响主流程）=====
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *sAfpFeatureStats = nil;
+static dispatch_queue_t sAfpFeatureQueue = NULL;
+static const NSUInteger kAfpFeatureDetailMax = 40;
+
+static NSString *afpFeatureOutcomeKey(AFPFeatureOutcome outcome) {
+    switch (outcome) {
+        case AFPFeatureOutcomeFail: return @"fail";
+        case AFPFeatureOutcomeSkip: return @"skip";
+        case AFPFeatureOutcomeAsync: return @"async";
+        default: return @"success";
+    }
+}
+
+static NSString *afpFeatureTrimDetail(NSString *detail) {
+    if (![detail isKindOfClass:NSString.class] || !detail.length) return @"";
+    if (detail.length > kAfpFeatureDetailMax) return [[detail substringToIndex:kAfpFeatureDetailMax] stringByAppendingString:@"…"];
+    return detail;
+}
+
+-(void)afpRecordFeature:(NSString *)module outcome:(AFPFeatureOutcome)outcome detail:(NSString *)detail {
+    if (![module isKindOfClass:NSString.class] || !module.length) return;
+    @try {
+        if (!sAfpFeatureQueue) sAfpFeatureQueue = dispatch_queue_create("afp.feature.stats", DISPATCH_QUEUE_SERIAL);
+        NSString *outKey = afpFeatureOutcomeKey(outcome);
+        NSString *detailTrim = afpFeatureTrimDetail(detail);
+        dispatch_async(sAfpFeatureQueue, ^{
+            if (!sAfpFeatureStats) sAfpFeatureStats = [NSMutableDictionary dictionary];
+            NSMutableDictionary *entry = sAfpFeatureStats[module];
+            if (![entry isKindOfClass:NSMutableDictionary.class]) {
+                entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"success": @0, @"fail": @0, @"skip": @0, @"async": @0,
+                    @"lastDetail": @"", @"lastFailMsg": @"", @"lastFailAt": @"" }];
+                sAfpFeatureStats[module] = entry;
+            }
+            entry[outKey] = @([entry[outKey] integerValue] + 1);
+            if (detailTrim.length) entry[@"lastDetail"] = detailTrim;
+            if (outcome == AFPFeatureOutcomeFail) {
+                entry[@"lastFailMsg"] = detailTrim.length ? detailTrim : @"-";
+                entry[@"lastFailAt"] = getCurrentDateTimeString() ?: @"";
+            }
+        });
+    } @catch (NSException *e) {
+        // 统计异常绝不影响主流程
+    }
+}
+
+-(NSDictionary<NSString *, NSDictionary *> *)afpFeatureStatsSummary {
+    if (!sAfpFeatureQueue) return @{};
+    __block NSDictionary *snap = nil;
+    dispatch_sync(sAfpFeatureQueue, ^{
+        snap = [sAfpFeatureStats copy] ?: @{};
+    });
+    return snap ?: @{};
+}
+
+-(void)afpClearFeatureStats {
+    if (!sAfpFeatureQueue) { sAfpFeatureStats = nil; return; }
+    dispatch_sync(sAfpFeatureQueue, ^{
+        [sAfpFeatureStats removeAllObjects];
+    });
+}
+
 // ===== v32：轻量诊断抓包（默认关，仅记回包摘要与计数，不存完整报文）=====
 static NSMutableArray<NSDictionary *> *sAfpDiagRing = nil;
 static dispatch_queue_t sAfpDiagQueue = NULL;
@@ -1743,7 +1806,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.14）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.15）", __DATE__, __TIME__]];
         }
     }
     
@@ -1794,6 +1857,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
                 if (pendingCollectBubbles) [pendingCollectBubbles removeAllObjects];
                 if (todayCollectedAnimalKeys) [todayCollectedAnimalKeys removeAllObjects];
             }
+            [self afpClearFeatureStats]; // v39.5.15：功能成败计数随每日重置一并清零
         }
         [defaults synchronize];
         if (hadEnergy || savedDate.length) {
@@ -4738,6 +4802,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
             if (![sEcoLifeAlreadyDoneLoggedDate isEqualToString:today]) {
                 sEcoLifeAlreadyDoneLoggedDate = today;
                 [self recordStage:@"光盘行动：今日已完成光盘打卡"];
+                [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeSkip detail:@"今日已完成"];
             }
             return;
         }
@@ -4749,6 +4814,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
             if (![sEcoLifeNoPhotoLoggedDate isEqualToString:today]) {
                 sEcoLifeNoPhotoLoggedDate = today;
                 [self recordStage:@"光盘行动：尚未缓存照片ID，请先手动完成一次光盘打卡（完成后将自动记住并每日自动复打）"];
+                [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeSkip detail:@"缺照片ID，请先手动完成一次"];
             }
             return;
         }
@@ -4764,6 +4830,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         if (!isOk) {
             sEcoLifeInProgress = NO;
             [self recordStage:@"光盘行动：餐前照片提交未成功，已中止本轮"];
+            [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeFail detail:@"餐前照片提交未成功"];
             return;
         }
         NSString *afterId = [[NSUserDefaults standardUserDefaults] stringForKey:@"ecoLifeDishAfterImageId"];
@@ -4780,6 +4847,7 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
         if (!isOk) {
             sEcoLifeInProgress = NO;
             [self recordStage:@"光盘行动：餐后照片提交未成功，已中止本轮"];
+            [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeFail detail:@"餐后照片提交未成功"];
             return;
         }
         NSString *dayPoint = sEcoLifeDayPoint.length ? sEcoLifeDayPoint : today;
@@ -4803,9 +4871,11 @@ static NSString *extractEcoLifeImageIdFromUrl(NSString *urlStr) {
             sEcoLifeDoneDate = today;
             NSString *toastMsg = [innerData[@"toastMsg"] isKindOfClass:NSString.class] ? innerData[@"toastMsg"] : @"打卡成功";
             [self recordStage:[NSString stringWithFormat:@"光盘行动：后台自动打卡完成（%@）", toastMsg]];
+            [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeSuccess detail:toastMsg];
         } else {
             NSString *errDesc = [resData[@"resultDesc"] isKindOfClass:NSString.class] ? resData[@"resultDesc"] : @"请稍后重试";
             [self recordStage:[NSString stringWithFormat:@"光盘行动：打卡提交未通过（%@）", errDesc]];
+            [self afpRecordFeature:@"光盘行动" outcome:AFPFeatureOutcomeFail detail:[NSString stringWithFormat:@"打卡未通过：%@", errDesc]];
         }
         return;
     }
@@ -7393,6 +7463,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                         } else {
                             [self recordStage:[NSString stringWithFormat:@"%@：服务端已确认领取成功", moduleTag]];
                         }
+                        [self afpRecordFeature:moduleTag outcome:AFPFeatureOutcomeSuccess detail:(gCurrentExecutingTaskTitle.length ? gCurrentExecutingTaskTitle : nil)];
                     }
                 }
             }
@@ -7441,6 +7512,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     } else {
                         [self recordStage:@"领奖励：今日能量签到成功，已重置并激活今日累计阶梯奖励"];
                     }
+                    [self afpRecordFeature:@"领奖励" outcome:AFPFeatureOutcomeSuccess detail:@"今日能量签到成功"];
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         [self queryVitalityTaskListWithForce:YES];
                     });
@@ -7502,6 +7574,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             if (!alreadyFailed) {
                 NSString *displayTitle = (gCurrentExecutingTaskTitle.length && ![gCurrentExecutingTaskTitle containsString:@"#"]) ? [NSString stringWithFormat:@"“%@”", gCurrentExecutingTaskTitle] : @"当前任务";
                 [self recordStage:[NSString stringWithFormat:@"%@：%@需手动交互完成，已自动跳过", moduleTag, displayTitle]];
+                [self afpRecordFeature:moduleTag outcome:AFPFeatureOutcomeSkip detail:[NSString stringWithFormat:@"需手动交互：%@", displayTitle]];
             }
         }
         
@@ -8401,16 +8474,19 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                 }
                 [self recordStage:[NSString stringWithFormat:@"神奇海洋·熔断拉黑 | 标识:%@ | 状态:%@ | 标题:%@ | 重试%ld/%ld | 执行%ld/%ld | 进度%ld/%ld",
                     taskKey, taskStatus, taskTitle, (long)oceanRetries, (long)oceanMaxRetries, (long)oceanDailyExecs, (long)oceanMaxDailyExecs, (long)rightsTimes, (long)rightsTimesLimit]];
+                [self afpRecordFeature:@"神奇海洋" outcome:AFPFeatureOutcomeFail detail:[NSString stringWithFormat:@"熔断拉黑：%@", taskTitle]];
                 continue;
             }
             if ([gDailyFailedTasks containsObject:taskKey]) {
                 [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(失败缓存) | 标识:%@ | 状态:%@ | 标题:%@ | 重试%ld | 执行%ld",
                     taskKey, taskStatus, taskTitle, (long)oceanRetries, (long)oceanDailyExecs]];
+                [self afpRecordFeature:@"神奇海洋" outcome:AFPFeatureOutcomeSkip detail:[NSString stringWithFormat:@"失败缓存：%@", taskTitle]];
                 continue;
             }
             if ([gDailyCompletedTasks containsObject:taskKey] && !isMultiIncomplete) {
                 [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(已完成缓存) | 标识:%@ | 状态:%@ | 标题:%@",
                     taskKey, taskStatus, taskTitle]];
+                [self afpRecordFeature:@"神奇海洋" outcome:AFPFeatureOutcomeSkip detail:[NSString stringWithFormat:@"已完成缓存：%@", taskTitle]];
                 continue;
             }
             
@@ -8466,6 +8542,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
                     NSLog(@"🌊 [神奇海洋] 任务【%@】属于互动型/答题/连续签到/外部游戏任务，不支持直接RPC完成，已自动跳过", taskTitle);
                     [self recordStage:[NSString stringWithFormat:@"神奇海洋·跳过(类型不支持) | 标识:%@ | 状态:%@ | 标题:%@",
                         taskKey, taskStatus, taskTitle]];
+                    [self afpRecordFeature:@"神奇海洋" outcome:AFPFeatureOutcomeSkip detail:[NSString stringWithFormat:@"类型不支持：%@", taskTitle]];
                 }
             }
         }
@@ -9744,6 +9821,7 @@ static NSString *sManorFeedBgOffDate = nil;
     }
     if (self.isManorChickenEating) {
         [self recordStage:@"蚂蚁庄园：小鸡当前正在进食中，暂无需投喂"];
+        [self afpRecordFeature:@"蚂蚁庄园" outcome:AFPFeatureOutcomeSkip detail:@"小鸡正在进食中"];
         return;
     }
     
@@ -9837,6 +9915,7 @@ static NSString *sManorFeedBgOffDate = nil;
         AFManorFeedPhaseReset();
         [self noteManorFeedBackgroundResult:NO];   // v37：后台失败计数，连错 2 次当日只在页面内投
         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂回执失败（%@），不记冷却，稍后重查本人状态", why]];
+        [self afpRecordFeature:@"蚂蚁庄园" outcome:AFPFeatureOutcomeFail detail:[NSString stringWithFormat:@"回执失败：%@", why]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self.enableAutoManor) [self enterManorFarm];   // v37：后台同样要能立刻重查，不再要求人在庄园页
         });
@@ -9876,6 +9955,7 @@ static NSString *sManorFeedBgOffDate = nil;
             AFManorFeedPhaseReset();
             [self noteManorFeedBackgroundResult:NO];
             [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：状态同步显示进食但背包未扣够（%ld→%ldg），不计成功，重查本人状态", (long)sManorFeedPrevFoodStock, (long)foodStock]];
+            [self afpRecordFeature:@"蚂蚁庄园" outcome:AFPFeatureOutcomeFail detail:[NSString stringWithFormat:@"背包未扣够：%ld→%ldg", (long)sManorFeedPrevFoodStock, (long)foodStock]];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self.enableAutoManor) [self enterManorFarm];
             });
@@ -9890,6 +9970,7 @@ static NSString *sManorFeedBgOffDate = nil;
         AFManorFeedPhaseReset();
         [self noteManorFeedBackgroundResult:NO];   // v37：回执成功但饭盆仍空，视作后台一次失败
         [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：%@结束但饭盆仍为空（未显示扣料），重查本人状态后重试", phaseName]];
+        [self afpRecordFeature:@"蚂蚁庄园" outcome:AFPFeatureOutcomeFail detail:[NSString stringWithFormat:@"饭盆仍空：%@", phaseName]];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (self.enableAutoManor) [self enterManorFarm];   // v37：后台同样重查
         });
@@ -9904,6 +9985,7 @@ static NSString *sManorFeedBgOffDate = nil;
     [[NSUserDefaults standardUserDefaults] synchronize];
     self.isManorChickenEating = YES;
     [self recordStage:[NSString stringWithFormat:@"蚂蚁庄园：投喂成功确认（%@），20 分钟内不再投喂", reason]];
+    [self afpRecordFeature:@"蚂蚁庄园" outcome:AFPFeatureOutcomeSuccess detail:reason];
 }
 
 - (void)collectManorChickenManurePot:(NSString *)potNo {
@@ -11121,6 +11203,7 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
         NSString *resCode = [NSString stringWithFormat:@"%@", dict[@"resultCode"] ?: (dict[@"code"] ?: (data[@"resultCode"] ?: (data[@"code"] ?: @"")))];
         if ([resCode isEqualToString:@"WateringTimeLimitError"] || [memo containsString:@"施肥次数已经用完"]) {
             [self recordStage:@"芭芭农场：今日施肥次数已达上限，明日再来"];
+            [self afpRecordFeature:@"芭芭农场" outcome:AFPFeatureOutcomeSkip detail:@"今日施肥次数已达上限"];
         }
         
         // 1. 小鸡肥料探测与处理
