@@ -1488,6 +1488,94 @@ static NSString *afpFeatureTrimDetail(NSString *detail) {
     });
 }
 
+// ===== v39.5.16：桥双时间戳判活（仅内存；区分死桥与"桥在但无回包"的假活；异常默认放行，不改发送/缓存/重试链路）=====
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *sAfpBridgeHealth = nil;
+static dispatch_queue_t sAfpBridgeQueue = NULL;
+static const NSTimeInterval kAfpBridgeReplyFreshSec = 120.0; // 距上次有效回包在此时长内视为活桥
+static const NSTimeInterval kAfpBridgeGraceSec = 15.0;      // 注册后宽限时长，宽限期内不因缺回包判死
+
+// 内部辅助：场景 key → 对应 weak 桥对象（不暴露到 .h）
+- (id)afpBridgeObjectForScene:(NSString *)sceneKey {
+    if (![sceneKey isKindOfClass:NSString.class]) return nil;
+    if ([sceneKey isEqualToString:@"reward"]) return self.rewardTaskBridge ?: self.jsBridge;
+    if ([sceneKey isEqualToString:@"ocean"]) return self.oceanBridge;
+    if ([sceneKey isEqualToString:@"farm"]) return self.farmBridge;
+    if ([sceneKey isEqualToString:@"manor"]) return self.manorBridge;
+    if ([sceneKey isEqualToString:@"aifish"]) return self.aiFishBridge;
+    if ([sceneKey isEqualToString:@"monopoly"]) return self.monopolyBridge;
+    if ([sceneKey isEqualToString:@"lottery"]) return self.lotteryBridge;
+    if ([sceneKey isEqualToString:@"dodo"]) return self.dodoBridge;
+    return nil;
+}
+
+- (void)afpBridgeSeenAtScene:(NSString *)sceneKey {
+    if (![sceneKey isKindOfClass:NSString.class] || !sceneKey.length) return;
+    @try {
+        if (!sAfpBridgeQueue) sAfpBridgeQueue = dispatch_queue_create("afp.bridge.health", DISPATCH_QUEUE_SERIAL);
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        dispatch_async(sAfpBridgeQueue, ^{
+            if (!sAfpBridgeHealth) sAfpBridgeHealth = [NSMutableDictionary dictionary];
+            NSMutableDictionary *entry = sAfpBridgeHealth[sceneKey];
+            if (![entry isKindOfClass:NSMutableDictionary.class]) {
+                entry = [NSMutableDictionary dictionaryWithDictionary:@{@"seenAt": @(now), @"lastReplyAt": @0}];
+                sAfpBridgeHealth[sceneKey] = entry;
+            }
+            if ([entry[@"seenAt"] doubleValue] <= 0) entry[@"seenAt"] = @(now);
+        });
+    } @catch (NSException *e) {
+        // 记录异常绝不影响主流程
+    }
+}
+
+- (void)afpBridgeReplyAtScene:(NSString *)sceneKey {
+    if (![sceneKey isKindOfClass:NSString.class] || !sceneKey.length) return;
+    @try {
+        if (!sAfpBridgeQueue) sAfpBridgeQueue = dispatch_queue_create("afp.bridge.health", DISPATCH_QUEUE_SERIAL);
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        dispatch_async(sAfpBridgeQueue, ^{
+            if (!sAfpBridgeHealth) sAfpBridgeHealth = [NSMutableDictionary dictionary];
+            NSMutableDictionary *entry = sAfpBridgeHealth[sceneKey];
+            if (![entry isKindOfClass:NSMutableDictionary.class]) {
+                entry = [NSMutableDictionary dictionaryWithDictionary:@{@"seenAt": @0, @"lastReplyAt": @(now)}];
+                sAfpBridgeHealth[sceneKey] = entry;
+            }
+            entry[@"lastReplyAt"] = @(now);
+        });
+    } @catch (NSException *e) {
+        // 记录异常绝不影响主流程
+    }
+}
+
+- (BOOL)afpBridgeAliveAtScene:(NSString *)sceneKey {
+    // 异常/无记录默认放行 YES，避免新增判活阻断原有自动流程
+    @try {
+        id bridge = [self afpBridgeObjectForScene:sceneKey];
+        if (!bridge) return NO; // 死桥：weak 已释放置 nil
+        if (!sAfpBridgeQueue) return YES;
+        __block NSDictionary *entry = nil;
+        dispatch_sync(sAfpBridgeQueue, ^{
+            entry = [sAfpBridgeHealth[sceneKey] copy];
+        });
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        NSTimeInterval seenAt = [entry[@"seenAt"] doubleValue];
+        NSTimeInterval lastReplyAt = [entry[@"lastReplyAt"] doubleValue];
+        if (seenAt > 0 && (now - seenAt) < kAfpBridgeGraceSec) return YES;  // 宽限期：刚注册尚未等到第一包
+        if (lastReplyAt > 0 && (now - lastReplyAt) < kAfpBridgeReplyFreshSec) return YES; // 活桥：近期有有效回包
+        return NO; // 疑似假活：无回包记录或回包已超期
+    } @catch (NSException *e) {
+        return YES;
+    }
+}
+
+- (NSDictionary *)afpBridgeHealthSummary {
+    if (!sAfpBridgeQueue) return @{};
+    __block NSDictionary *snap = nil;
+    dispatch_sync(sAfpBridgeQueue, ^{
+        snap = [sAfpBridgeHealth copy] ?: @{};
+    });
+    return snap ?: @{};
+}
+
 // ===== v32：轻量诊断抓包（默认关，仅记回包摘要与计数，不存完整报文）=====
 static NSMutableArray<NSDictionary *> *sAfpDiagRing = nil;
 static dispatch_queue_t sAfpDiagQueue = NULL;
@@ -1806,7 +1894,7 @@ static dispatch_source_t sBackgroundPulseTimer = nil;
         static BOOL pkFingerprintPrinted = NO;
         if (!pkFingerprintPrinted) {
             pkFingerprintPrinted = YES;
-            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.15）", __DATE__, __TIME__]];
+            [self recordStage:[NSString stringWithFormat:@"[PK指纹] dylib 构建于 %s %s（PK补收 v39.5.16）", __DATE__, __TIME__]];
         }
     }
     
@@ -3451,44 +3539,52 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
         if ([lowerUrl containsString:@"180020010001293606"] || [lowerUrl containsString:@"monopoly"] || [lowerUrl containsString:@"hsdwy"] || [lowerUrl containsString:@"patrol"] || [lowerUrl containsString:@"guardian"]) {
             self.monopolyBridge = bridge;
             self.monopolyH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"monopoly"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [self claimAllVisibleMonopolyRewardsOnWebView];
             });
         } else if ([lowerUrl containsString:@"180020010001290531"] || [lowerUrl containsString:@"aifish"] || [lowerUrl containsString:@"antaifish"]) {
             self.aiFishBridge = bridge;
             self.aiFishH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"aifish"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [self claimAllVisibleAIFishRewardsOnWebView];
             });
         } else if ([lowerUrl containsString:@"180020010001263018"] || [lowerUrl containsString:@"farm"] || [lowerUrl containsString:@"orchard"]) {
             self.farmBridge = bridge;
             self.farmH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"farm"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [self claimAllVisibleFarmRewardsOnWebView];
             });
         } else if ([lowerUrl containsString:@"2021003115672468"] || [lowerUrl containsString:@"ocean"]) {
             self.oceanBridge = bridge;
             self.oceanH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"ocean"];
         } else if ([lowerUrl containsString:@"180020010001279274"] || [lowerUrl containsString:@"lotterymachine"] || [lowerUrl containsString:@"draw"]) {
             self.lotteryBridge = bridge;
             self.lotteryH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"lottery"];
         } else if ([lowerUrl containsString:@"pvphome"] || [lowerUrl containsString:@"pvp"] || [lowerUrl containsString:@"pkcontest"] || [lowerUrl containsString:@"pkfind"] || [lowerUrl containsString:@"challenge"] || [lowerUrl containsString:@"arena"] || [lowerUrl containsString:@"listrank"]) {
             self.lastPkInteractionTime = [[NSDate date] timeIntervalSince1970];
         } else if (([lowerUrl containsString:@"180020010001247580"] && [lowerUrl containsString:@"home.html"]) || [lowerUrl containsString:@"vitality"] || [lowerUrl containsString:@"reward"] || [lowerUrl hasSuffix:@"home.html"]) {
             self.jsBridge = bridge;
             self.rewardTaskBridge = bridge;
             self.rewardTaskH5Url = effectiveUrl;
+            [self afpBridgeSeenAtScene:@"reward"];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
                 [self claimAllVisibleRewardTaskRewardsOnWebView];
             });
         } else {
             if (!self.jsBridge) {
                 self.jsBridge = bridge;
+                [self afpBridgeSeenAtScene:@"reward"];
             }
         }
     } else {
         if (!self.jsBridge) {
             self.jsBridge = bridge;
+            [self afpBridgeSeenAtScene:@"reward"];
         }
     }
 }
@@ -3599,6 +3695,10 @@ static BOOL isSafeFarmTask(NSString *taskType, NSString *title) {
         self.rewardTaskBridge = self.jsBridge;
     }
     PSDJsBridge *bridge = self.rewardTaskBridge;
+    // v39.5.16：主桥疑似假活（对象在但超期无回包）时不直接使用，进入兜底链；判活异常默认放行
+    if (bridge && ![self afpBridgeAliveAtScene:@"reward"]) {
+        bridge = nil;
+    }
     if (!bridge) {
         bridge = self.jsBridge ?: self.oceanBridge ?: self.aiFishBridge ?: self.farmBridge ?: self.monopolyBridge ?: self.lotteryBridge;
     }
@@ -5332,6 +5432,7 @@ static const NSTimeInterval kFarmPageActiveWindow = 120.0;  // 最近 120 秒内
     PSDJsBridge *bridge = self.farmBridge ?: self.jsBridge;   // v24：共用桥兜底，不再因 farmBridge 被清空而整条放弃
     if (!bridge) return;
     BOOL afpFarmQueryBridgeReady = (self.farmBridge && self.farmBridge != self.jsBridge);   // v35：独立农场桥可用即允许后台跑
+    if (afpFarmQueryBridgeReady && ![self afpBridgeAliveAtScene:@"farm"]) afpFarmQueryBridgeReady = NO; // v39.5.16：识别独立桥假活（超期无回包）
     if (!afpFarmQueryBridgeReady && ![self isFarmPageActive]) {   // v8：既不在农场页又没有独立农场桥，就不发农场 RPC
         [self logFarmSkipIfNeeded:@"不在芭芭农场页面"];
         return;
@@ -6981,6 +7082,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 }
 
 -(void)handleVitalityTaskListResponse:(id)args {
+    [self afpBridgeReplyAtScene:@"reward"];
     if ((!self.enableAutoRewardTasks && !self.enableAutoOceanTasks && !self.enableAutoAIFish && !self.enableAutoDodoTasks && !self.enableAutoFarmTasks && !self.enableAutoPatrolNew) || ![args isKindOfClass:NSDictionary.class]) return;
     if ([AntForestManager isManorResponse:args]) return;
     @try {
@@ -8078,6 +8180,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
             // 芭芭农场任务统一交由 handleFarmResponse: 专属解析，杜绝与 handleVitalityTaskListResponse: 双重入队和原始 ID 噪声
             if ([sceneCode containsString:@"FARM"] || [sceneCode containsString:@"ORCHARD"] || [sceneCode isEqualToString:@"10021"] || [sceneCode isEqualToString:@"3646"] || [sceneCode hasPrefix:@"BABA_"]) {
                 BOOL afpFarmBridgeReady = (self.farmBridge && self.farmBridge != self.jsBridge);
+                if (afpFarmBridgeReady && ![self afpBridgeAliveAtScene:@"farm"]) afpFarmBridgeReady = NO; // v39.5.16：识别独立桥假活（超期无回包）
                 // v35：3.3.0 起农场后台化——有独立农场桥时不再要求停留在农场页；只有共用桥（jsBridge）时才要求页面在场，避免农场 RPC 打到森林首页
                 if (!self.enableAutoFarmTasks || !(self.farmBridge || self.jsBridge) || (!afpFarmBridgeReady && ![self isFarmPageActive])) continue;
                 if ([taskType containsString:@"ORCHARD_POP"] || [taskType containsString:@"MIGRATE"] || [taskType containsString:@"POP_MIGRATE"]) continue;
@@ -8296,6 +8399,7 @@ static BOOL isTimedOceanGameTask(NSString *taskType, NSString *title, NSDictiona
 }
 
 -(void)handleOceanTaskListResponse:(id)args {
+    [self afpBridgeReplyAtScene:@"ocean"];
     // v26：原来只要出现海洋回包就认为用户在海洋页，但森林首页里的海洋入口、以及插件自己的
     // 定时查询同样会带回包，结果人在首页 PK 也被一直让行。真正的“在海洋页”判据是海洋桥
     // 独立于森林桥（与第 3003 / 5236 / 3285 行等处一致）。
@@ -9895,6 +9999,7 @@ static NSString *sManorFeedBgOffDate = nil;
 
 // v32 P1：投喂回执判定——只认 callbackId 对上的这一笔
 -(void)handleManorFeedReceipt:(NSDictionary *)dict resData:(NSDictionary *)resData callbackId:(NSString *)callbackId {
+    [self afpBridgeReplyAtScene:@"manor"];
     if (sManorFeedPhase == AFManorFeedPhaseIdle) return;
     if (sManorFeedPhaseCallbackId.length && callbackId.length && ![callbackId isEqualToString:sManorFeedPhaseCallbackId]) {
         // 不是我们这一笔（例如用户手动投喂），忽略
@@ -9940,6 +10045,7 @@ static NSString *sManorFeedBgOffDate = nil;
 
 // v32 P1：有饭盆字段的状态同步回包，给在途投喂结账
 -(void)handleManorStateSync:(BOOL)hasTroughFields isEating:(BOOL)isEating foodInTrough:(NSInteger)foodInTrough foodStock:(NSInteger)foodStock hasStockField:(BOOL)hasStockField {
+    [self afpBridgeReplyAtScene:@"manor"];
     if (!hasTroughFields) return;
     if (sManorFeedPhase == AFManorFeedPhaseIdle) return;   // 空闲态由 A 段维护 20 分钟冷却，这里不重复记账
     if (isEating) {
@@ -10505,6 +10611,7 @@ static NSTimeInterval sManorFeedCheckLastTime = 0;
 }
 
 - (void)handleManorResponse:(NSDictionary *)dict {
+    [self afpBridgeReplyAtScene:@"manor"];
     // v26：同海洋，庄园回包也会从森林桥/后台查询里回来，只有庄园桥独立存在时才认为人在庄园页
     if (self.manorBridge && self.manorBridge != self.jsBridge) {
         noteNonForestPageActivity();
@@ -11143,6 +11250,7 @@ static void extractFarmTasksRecursive(id obj, int depth, NSMutableArray *outTask
 }
 
 - (void)handleFarmResponse:(NSDictionary *)dict {
+    [self afpBridgeReplyAtScene:@"farm"];
     if (![dict isKindOfClass:NSDictionary.class]) return;
     if (!self.enableAutoFarmTasks) return;              // v8：面板开关真正生效，关掉就不再处理农场回包
     // v25：农场回包的结构只打在 NSLog 里，导出的收取日志看不到；v24 加的「回包归类」判断一直没命中，
