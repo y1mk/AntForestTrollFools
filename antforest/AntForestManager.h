@@ -207,6 +207,12 @@ typedef NS_ENUM(NSInteger, AFPFeatureOutcome) {
 -(NSDictionary<NSString *, NSDictionary *> *)afpFeatureStatsSummary;
 -(void)afpClearFeatureStats;
 
+// v39.5.16：桥双时间戳判活（SeenAt/LastReplyAt；区分死桥与"桥在但无回包"的假活；异常默认放行，不改发送链路）
+-(void)afpBridgeSeenAtScene:(NSString *)sceneKey;
+-(void)afpBridgeReplyAtScene:(NSString *)sceneKey;
+-(BOOL)afpBridgeAliveAtScene:(NSString *)sceneKey;
+-(NSDictionary *)afpBridgeHealthSummary;
+
 // 任务中心：自动签到与领奖励
 -(void)queryVitalityTaskList;
 -(void)queryVitalityTaskListWithForce:(BOOL)force;
