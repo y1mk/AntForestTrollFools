@@ -2256,11 +2256,9 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     UIButton *diagCapture = [self settingsButtonWithTitle:@"诊断抓包（轻量摘要）" detail:@"默认关；只记回包标签与计数，不存完整报文，几乎零开销" icon:@"waveform.path.ecg" action:nil];
     UISwitch *diagCaptureSwitch = [[UISwitch alloc] init]; diagCaptureSwitch.on = AntForestManager.sharedInstance.enableDiagCapture; diagCaptureSwitch.translatesAutoresizingMaskIntoConstraints = NO; [diagCaptureSwitch addTarget:self action:@selector(toggleDiagCapture:) forControlEvents:UIControlEventValueChanged]; [diagCapture addSubview:diagCaptureSwitch];
 
-    UIButton *clearCache = [self settingsButtonWithTitle:@"清除今日任务缓存" detail:@"解除被熔断拉黑的失败任务并重新尝试；可选是否一并清空已完成记录" icon:@"arrow.counterclockwise.circle" action:@selector(clearTaskCache)];
-
     UIButton *diagExport = [self settingsButtonWithTitle:@"导出诊断日志" detail:@"把最近 400 条回包摘要写成 txt 并弹出分享" icon:@"square.and.arrow.up" action:@selector(exportDiagLog)];
 
-    [contentView addSubview:quietTipCard]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:aiFishTouch]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife]; [contentView addSubview:diagCapture]; [contentView addSubview:clearCache]; [contentView addSubview:diagExport];
+    [contentView addSubview:quietTipCard]; [contentView addSubview:schedule]; [contentView addSubview:step]; [contentView addSubview:water]; [contentView addSubview:rainGrant]; [contentView addSubview:revive]; [contentView addSubview:earn]; [contentView addSubview:ocean]; [contentView addSubview:oceanTasks]; [contentView addSubview:reward]; [contentView addSubview:aiFish]; [contentView addSubview:aiFishTouch]; [contentView addSubview:dodoTasks]; [contentView addSubview:farmTasks]; [contentView addSubview:manorTasks]; [contentView addSubview:manorHire]; [contentView addSubview:patrolNew]; [contentView addSubview:ecoLife]; [contentView addSubview:diagCapture]; [contentView addSubview:diagExport];
     [NSLayoutConstraint activateConstraints:@[
         [contentView.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor],
         [contentView.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor],
@@ -2287,8 +2285,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [patrolNew.topAnchor constraintEqualToAnchor:manorHire.bottomAnchor constant:12], [patrolNew.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [patrolNew.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [patrolNew.heightAnchor constraintEqualToConstant:70],
         [ecoLife.topAnchor constraintEqualToAnchor:patrolNew.bottomAnchor constant:12], [ecoLife.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [ecoLife.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [ecoLife.heightAnchor constraintEqualToConstant:70],
         [diagCapture.topAnchor constraintEqualToAnchor:ecoLife.bottomAnchor constant:12], [diagCapture.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagCapture.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagCapture.heightAnchor constraintEqualToConstant:70],
-        [clearCache.topAnchor constraintEqualToAnchor:diagCapture.bottomAnchor constant:12], [clearCache.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [clearCache.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [clearCache.heightAnchor constraintEqualToConstant:70],
-        [diagExport.topAnchor constraintEqualToAnchor:clearCache.bottomAnchor constant:12], [diagExport.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagExport.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagExport.heightAnchor constraintEqualToConstant:70],
+        [diagExport.topAnchor constraintEqualToAnchor:diagCapture.bottomAnchor constant:12], [diagExport.leadingAnchor constraintEqualToAnchor:schedule.leadingAnchor], [diagExport.trailingAnchor constraintEqualToAnchor:schedule.trailingAnchor], [diagExport.heightAnchor constraintEqualToConstant:70],
         [diagExport.bottomAnchor constraintEqualToAnchor:contentView.bottomAnchor constant:-24],
         
         [reviveSwitch.trailingAnchor constraintEqualToAnchor:revive.trailingAnchor constant:-18], [reviveSwitch.centerYAnchor constraintEqualToAnchor:revive.centerYAnchor],
@@ -2476,6 +2473,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 
     UIButton *settingsButton = [self topBarButtonWithIcon:@"gearshape.fill" action:@selector(showSettings) accessibilityLabel:@"功能设置"];
     UIButton *copyButton = [self topBarButtonWithIcon:@"doc.on.doc.fill" action:@selector(copyDiagnosticLogs:) accessibilityLabel:@"复制日志"];
+    UIButton *cacheButton = [self topBarButtonWithIcon:@"arrow.counterclockwise.circle" action:@selector(clearTaskCache) accessibilityLabel:@"清除任务缓存"];
     UIButton *clearButton = [self topBarButtonWithIcon:@"trash.fill" action:@selector(clearLogs) accessibilityLabel:@"清空日志"];
 
     UIStackView *stats = [[UIStackView alloc] init];
@@ -2639,7 +2637,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 #elif ENABLE_PROBE_LOGS
     versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 能量雨探针版";
 #else
-    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.15";
+    versionLabel.text = @"当前版本：v3.3.0+雨3.2.10 · PK补收 v39.5.16";
 #endif
     versionLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightRegular];
     versionLabel.textColor = [UIColor systemGray2Color];
@@ -2650,6 +2648,7 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
     [self.view addSubview:title];
     [self.view addSubview:settingsButton];
     [self.view addSubview:copyButton];
+    [self.view addSubview:cacheButton];
     [self.view addSubview:clearButton];
     [self.view addSubview:stats];
     [self.view addSubview:card];
@@ -2672,8 +2671,10 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
         [title.trailingAnchor constraintLessThanOrEqualToAnchor:settingsButton.leadingAnchor constant:-10],
         [settingsButton.trailingAnchor constraintEqualToAnchor:copyButton.leadingAnchor constant:-8],
         [settingsButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
-        [copyButton.trailingAnchor constraintEqualToAnchor:clearButton.leadingAnchor constant:-8],
+        [copyButton.trailingAnchor constraintEqualToAnchor:cacheButton.leadingAnchor constant:-8],
         [copyButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [cacheButton.trailingAnchor constraintEqualToAnchor:clearButton.leadingAnchor constant:-8],
+        [cacheButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
         [clearButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
         [clearButton.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
         [stats.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:12],
@@ -2933,19 +2934,39 @@ static void portLayoutTableHeaderTip(UITableView *tableView) {
 }
 
 - (NSArray<NSString *> *)afpFeatureSummaryLines {
-    NSDictionary<NSString *, NSDictionary *> *stats = [AntForestManager sharedInstance].afpFeatureStatsSummary ?: @{};
-    if (stats.count == 0) return @[];
+    AntForestManager *manager = AntForestManager.sharedInstance;
+    NSDictionary<NSString *, NSDictionary *> *stats = manager.afpFeatureStatsSummary ?: @{};
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    [lines addObject:@"📊 功能成败汇总（今日）"];
-    NSArray<NSString *> *modules = [stats.allKeys sortedArrayUsingSelector:@selector(compare:)];
-    for (NSString *module in modules) {
-        NSDictionary *e = stats[module];
-        NSInteger s = [e[@"success"] integerValue];
-        NSInteger f = [e[@"fail"] integerValue];
-        NSInteger k = [e[@"skip"] integerValue];
-        NSString *last = [e[@"lastDetail"] isKindOfClass:NSString.class] ? e[@"lastDetail"] : @"";
-        NSString *line = [NSString stringWithFormat:@"%@  ✅%ld · ❌%ld · ⏭%ld%@", module, (long)s, (long)f, (long)k, last.length ? [NSString stringWithFormat:@" ｜ 最近：%@", last] : @""];
-        [lines addObject:line];
+    if (stats.count > 0) {
+        [lines addObject:@"📊 功能成败汇总（今日）"];
+        NSArray<NSString *> *modules = [stats.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *module in modules) {
+            NSDictionary *e = stats[module];
+            NSInteger s = [e[@"success"] integerValue];
+            NSInteger f = [e[@"fail"] integerValue];
+            NSInteger k = [e[@"skip"] integerValue];
+            NSString *last = [e[@"lastDetail"] isKindOfClass:NSString.class] ? e[@"lastDetail"] : @"";
+            NSString *line = [NSString stringWithFormat:@"%@  ✅%ld · ❌%ld · ⏭%ld%@", module, (long)s, (long)f, (long)k, last.length ? [NSString stringWithFormat:@" ｜ 最近：%@", last] : @""];
+            [lines addObject:line];
+        }
+    }
+    // v39.5.16：桥接活度（SeenAt/LastReplyAt 双时间戳；🟢活桥 / 🔴死桥或假活）
+    NSDictionary *health = manager.afpBridgeHealthSummary ?: @{};
+    if (health.count > 0) {
+        NSDictionary<NSString *, NSString *> *names = @{
+            @"reward": @"领奖励", @"ocean": @"神奇海洋", @"farm": @"芭芭农场", @"manor": @"蚂蚁庄园",
+            @"aifish": @"AI摸鱼", @"monopoly": @"保护地", @"lottery": @"森林寻宝", @"dodo": @"神奇物种" };
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        [lines addObject:@"🔌 桥接活度"];
+        for (NSString *key in [health.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            NSDictionary *e = health[key];
+            BOOL alive = [manager afpBridgeAliveAtScene:key];
+            NSTimeInterval lastReply = [e[@"lastReplyAt"] doubleValue];
+            NSString *ago = lastReply > 0 ? [NSString stringWithFormat:@"%lds 前", (long)(now - lastReply)] : @"无回包";
+            NSString *name = names[key] ?: key;
+            NSString *state = alive ? @"🟢" : @"🔴";
+            [lines addObject:[NSString stringWithFormat:@"%@ %@ ｜ %@", state, name, ago]];
+        }
     }
     return lines;
 }
@@ -3075,13 +3096,7 @@ static void setButtonCollapsed(UIButton *button, BOOL collapsed, BOOL animated) 
 }
 
 static void scheduleButtonCollapse(UIButton *button) {
-    NSInteger token = [objc_getAssociatedObject(button, AntForestButtonCollapseTokenKey) integerValue] + 1;
-    objc_setAssociatedObject(button, AntForestButtonCollapseTokenKey, @(token), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (button.superview && [objc_getAssociatedObject(button, AntForestButtonCollapseTokenKey) integerValue] == token) {
-            setButtonCollapsed(button, YES, YES);
-        }
-    });
+    // v39.5.16：叶子图标常显，禁用静置 2 秒自动折叠；保留方法签名以便后续回退
 }
 
 static void expandButton(UIButton *button) {
@@ -3096,7 +3111,6 @@ static void dockButton(UIButton *button) {
     [[NSUserDefaults standardUserDefaults] setBool:left forKey:AntForestButtonSideKey];
     setButtonCollapsed(button, NO, YES);
     saveButtonPosition(button, left);
-    scheduleButtonCollapse(button);
 }
 
 static void handleButtonPan(id controller, SEL _cmd, UIPanGestureRecognizer *gesture) {
@@ -3147,7 +3161,6 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     if (existingButton) {
         if (reveal) {
             expandButton(existingButton);
-            scheduleButtonCollapse(existingButton);
         }
         return;
     }
@@ -3174,8 +3187,7 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     [button setImage:image forState:UIControlStateNormal];
     [parentView addSubview:button];
     [button addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull action) {
-        if (buttonIsCollapsed(button)) { expandButton(button); scheduleButtonCollapse(button); }
-        else showLogPanel(button);
+        showLogPanel(button);
     }] forControlEvents:UIControlEventTouchUpInside];
     CGFloat savedX = [[NSUserDefaults standardUserDefaults] floatForKey:AntForestButtonXKey];
     CGFloat savedY = [[NSUserDefaults standardUserDefaults] floatForKey:AntForestButtonYKey];
@@ -3187,8 +3199,7 @@ static void addLogButton(UIViewController *controller, BOOL reveal) {
     }
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:parentView action:@selector(antforestHandlePan:)];
     [button addGestureRecognizer:pan];
-    if (reveal) scheduleButtonCollapse(button);
-    else setButtonCollapsed(button, YES, NO);
+    setButtonCollapsed(button, NO, NO);
 }
 
 static id unarchiveDataSafe(NSData *data, Class primaryClass) {
